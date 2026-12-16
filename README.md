@@ -115,6 +115,7 @@ Or use the web upload: on your empty repository page, click **uploading an exist
 ## Before you go live
 
 - The info pages currently use placeholder addresses (`contact@example.com`, `privacy@example.com`, `report@example.com`) — search for `example.com` and put your own addresses in.
+- `index.html` hard-codes `canonical`, `og:url` and the `og:image` / `twitter:image` link-preview card to the demo domain `https://ochena-sksj.zai-ai.site/`, because Facebook, WhatsApp and Telegram only show a preview image when the URL is absolute. When you host Ochena on your own domain, search for `ochena-sksj.zai-ai.site` in `index.html` and replace it with yours.
 - Review `terms.html` and `privacy.html`: they describe how the site works today (no storage, report flow, 18+ rule) and should match how you actually run the site.
 - The site is for adults only (18+); the gate enforces an agreement, and the report/block tools are in the chat menu.
 
