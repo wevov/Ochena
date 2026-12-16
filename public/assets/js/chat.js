@@ -1,0 +1,1095 @@
+/* Ochena — simplest text chat, powered by the Socket.IO backend.
+   Same UI/UX as the original site (home → 18+ gate → chat), but the engine is
+   Socket.IO: matchmaking, text messages, typing indicator, read receipts,
+   sounds, and file attachments (images, video, PDF, any file up to 80 MB). */
+(function () {
+  "use strict";
+
+  var $ = function (id) { return document.getElementById(id); };
+  var screens = { home: $("screen-home"), gate: $("screen-gate"), chat: $("screen-chat"), banned: $("screen-banned") };
+
+  var messagesEl = $("messages");
+  var statusEl = $("status");
+  var typingEl = $("typing");
+  var input = $("msg-input");
+  var sendBtn = $("send-btn");
+  var btnNext = $("btn-next");
+  var btnEnd = $("btn-end");
+  var btnReport = $("btn-report");
+  var btnBlock = $("btn-block");
+  var btnAttach = $("btn-attach");
+  var fileInput = $("file-input");
+  var btnSave = $("btn-save");
+  // "Save chat as picture" is switched off for now (owner, 2026-12-14). Set to true to bring it back.
+  var SAVE_ENABLED = false;
+  if (!SAVE_ENABLED && btnSave) btnSave.hidden = true;
+  var IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  var MAX_FILE_MB = 80;            // server hard cap is 100 MB; warn above 80 MB
+
+  var state = "idle";              // idle | searching | connected | left | ended
+  var socket = null;               // created on the first search
+  var typingStopTimer = null;       // hides the typing pill if the partner's tab dies
+  var lastTypingSent = 0;
+  var gen = 0;                     // guards stale async results
+
+  /* ================= socket ================= */
+  function ensureSocket() {
+    if (socket) return socket;
+    socket = io({ transports: ["websocket", "polling"] });
+    wireSocket(socket);
+    return socket;
+  }
+
+  function wireSocket(s) {
+    s.on("connect", function () {
+      if (state === "searching") {
+        banner("back");
+        s.emit("newMatch");
+      }
+    });
+    s.on("disconnect", function () {
+      if (state === "searching") {
+        // socket.io retries by itself; the "connect" handler re-queues us.
+        statusEl.textContent = "Connection problem, retrying...";
+        banner("lost");
+      } else if (state === "connected") {
+        // This backend has no session resumption: the partner is gone for good.
+        banner("lost");
+        setState("ended", { note: "Connection lost. The chat ended." });
+      }
+    });
+    s.on("connect_error", function () {
+      if (state === "searching" || state === "connected") banner("lost");
+    });
+
+    s.on("onlineCount", function (n) { showOnline(n); });
+
+    s.on("searching", function () { if (state === "searching") showSearching(); });
+
+    s.on("clearChat", function () {
+      // A new match starts: wipe the old conversation (a "partner" event follows).
+      messagesEl.textContent = "";
+      msgEls = {};
+    });
+
+    s.on("partner", function () {
+      if (screens.chat.hidden) return;
+      banner("connected");
+      setState("connected");
+      sound("match");
+    });
+
+    s.on("typing", function (isTyping) {
+      if (state !== "connected") return;
+      typingEl.hidden = !isTyping;
+      clearTimeout(typingStopTimer);
+      if (isTyping) {
+        statusEl.textContent = "Stranger is typing...";
+        sound("typing");
+        typingStopTimer = setTimeout(function () { typingEl.hidden = true; }, 5000);
+      } else {
+        statusEl.textContent = STATUS.connected;
+      }
+    });
+
+    s.on("chatMessage", function (data) {
+      if (state !== "connected" || !data) return;
+      if (data.file) {
+        receiveFile(data.file, data.id);
+      } else if (data.text) {
+        var el = addMessage("them", data.text, false, data.reply ? flipReply(data.reply) : null);
+        if (data.id) setId(el, data.id);
+        markBanglaInput();
+      }
+      sound("receive");
+      notifySeen();
+    });
+
+    // The stranger reacted to a message (emoji: name string, "" = removed).
+    s.on("messageReaction", function (d) {
+      if (state !== "connected" || !d || !d.id) return;
+      var el = msgEls[d.id];
+      if (el) setReacts(el, { me: (el._react || {}).me, them: d.emoji && EMOJI[d.emoji] ? d.emoji : null });
+    });
+
+    s.on("message-seen", function () {
+      // The partner looked at our messages: the receipt line flips to "Seen".
+      messagesEl.querySelectorAll(".msg-me").forEach(function (m) { m.classList.add("is-seen"); });
+      paintReceipt();
+    });
+
+    s.on("partner-left", function () {
+      if (state !== "connected") return;
+      setState("left");
+    });
+  }
+
+  function findStranger() {
+    gen++;
+    ensureSocket();
+    setState("searching");
+    if (socket.connected) socket.emit("newMatch");
+    else socket.connect();  // a manually disconnected socket never auto-reconnects
+    // once it opens, the "connect" handler emits newMatch (state is already "searching").
+  }
+
+  /* ================= screens ================= */
+  function show(name) {
+    Object.keys(screens).forEach(function (key) { screens[key].hidden = key !== name; });
+    document.documentElement.classList.toggle("in-chat", name === "chat" && !IOS);
+    if (name !== "chat") iosKb(false);
+    window.scrollTo(0, 0);
+    fitView();
+  }
+
+  document.querySelectorAll("[data-go]").forEach(function (el) {
+    el.addEventListener("click", function () { show(el.getAttribute("data-go")); });
+  });
+
+  /* Phone keyboard: the chat fills exactly the visible part of the screen. */
+  var vv = window.visualViewport;
+  function fitView() {
+    var cl = document.documentElement.classList;
+    if (!vv || !(cl.contains("in-chat") || cl.contains("ios-kb"))) return;
+    var box = messagesEl;
+    var pinned = box && box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    var st = document.documentElement.style;
+    if (!IOS && window.scrollY) window.scrollTo(0, 0);
+    st.setProperty("--vvh", Math.round(vv.height) + "px");
+    st.setProperty("--vvt", Math.round(vv.offsetTop) + "px");
+    if (pinned) box.scrollTop = box.scrollHeight;
+  }
+  var fitUntil = 0;
+  function fitSoon() {
+    var go = !fitUntil;
+    fitUntil = Date.now() + 1200;
+    if (!go) return;
+    (function loop() {
+      fitView();
+      if (Date.now() < fitUntil) requestAnimationFrame(loop);
+      else fitUntil = 0;
+    })();
+  }
+  var iosKbTimer = 0;
+  function iosKb(on) {
+    clearTimeout(iosKbTimer);
+    var cl = document.documentElement.classList;
+    if (on) {
+      if (!IOS || !vv || screens.chat.hidden) return;
+      cl.add("ios-kb");
+      fitSoon();
+      return;
+    }
+    if (!cl.contains("ios-kb")) return;
+    cl.remove("ios-kb");
+    document.documentElement.style.removeProperty("--vvh");
+    document.documentElement.style.removeProperty("--vvt");
+    if (window.scrollY) window.scrollTo(0, 0);
+  }
+  if (IOS) {
+    input.addEventListener("focus", function () { iosKb(true); });
+    input.addEventListener("blur", function () {
+      clearTimeout(iosKbTimer);
+      iosKbTimer = setTimeout(function () { if (document.activeElement !== input) iosKb(false); }, 350);
+    });
+  }
+  if (vv) {
+    vv.addEventListener("resize", fitSoon);
+    vv.addEventListener("scroll", fitSoon);
+    window.addEventListener("resize", fitSoon);
+    window.addEventListener("orientationchange", fitSoon);
+    document.addEventListener("focusin", fitSoon);
+    document.addEventListener("focusout", fitSoon);
+  }
+
+  /* ================= 18+ gate ================= */
+  var chkAgree = $("chk-agree");
+  var gateSubmit = $("gate-submit");
+  var gateError = $("gate-error");
+  function updateGate() { gateSubmit.disabled = !chkAgree.checked; }
+  chkAgree.addEventListener("change", updateGate);
+
+  var startGroup = $("start-group");
+  function startClicked() {
+    if (startGroup.classList.contains("is-loading")) return;
+    startGroup.classList.add("is-loading");
+    startGroup.querySelector(".start-label").textContent = "Connecting...";
+    setTimeout(function () {
+      chkAgree.checked = false;
+      gateError.hidden = true;
+      updateGate();
+      show("gate");
+      startGroup.classList.remove("is-loading");
+      startGroup.querySelector(".start-label").textContent = "Start chatting";
+    }, 750);
+  }
+  $("start-btn").addEventListener("click", startClicked);
+  $("start-arrow").addEventListener("click", startClicked);
+
+  $("gate-form").addEventListener("submit", function (e) {
+    e.preventDefault();
+    if (gateSubmit.disabled) return;
+    gateError.hidden = true;
+    show("chat");
+    findStranger();
+  });
+
+  /* ================= messages ================= */
+  var BN = /[\u0980-\u09FF]/;
+  function addMessage(kind, text, alert, reply) {
+    var el = document.createElement("div");
+    el.className = "msg msg-" + kind + (alert ? " is-alert" : "");
+    if (kind !== "system" && BN.test(text)) { el.classList.add("is-bn"); el.lang = "bn"; }
+    if (kind === "system") {
+      el.textContent = text;
+    } else {
+      if (reply) { el.appendChild(quoteEl(reply)); el._reply = reply.id; }
+      var t = document.createElement("span");
+      t.className = "txt";
+      t.textContent = text;
+      el.appendChild(t);
+    }
+    appendBubble(el);
+    return el;
+  }
+
+  function appendBubble(el) {
+    var nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
+    messagesEl.appendChild(el);
+    if (!el.classList.contains("msg-them") || nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function showSearching() {
+    messagesEl.textContent = "";
+    var box = document.createElement("div");
+    box.className = "searching";
+    box.innerHTML = '<div class="logo" aria-hidden="true"><span class="dot dot-a"></span><span class="dot dot-b"></span></div>';
+    var p = document.createElement("p");
+    p.textContent = "Looking for someone to chat with...";
+    box.appendChild(p);
+    var cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn btn-ghost";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", goHome);
+    box.appendChild(cancel);
+    messagesEl.appendChild(box);
+  }
+
+  /* ================= states ================= */
+  var STATUS = {
+    searching: "Looking for a stranger...",
+    connected: "Chatting with a stranger",
+    left: "Stranger left",
+    ended: "Chat ended"
+  };
+  function refreshStatus() { if (STATUS[state]) statusEl.textContent = STATUS[state]; }
+
+  function setState(next, opts) {
+    opts = opts || {};
+    state = next;
+    var hadPartner = next === "connected" || next === "left" || next === "ended";
+
+    typingEl.hidden = true;
+    disarmNext();
+    hideBanner();
+    closeReactBar();
+    cancelReply();
+    if (next === "searching" || next === "connected") msgEls = {};
+    statusEl.classList.toggle("is-searching", next === "searching");
+    refreshStatus();
+
+    if (next === "searching") {
+      showSearching();
+    } else if (next === "connected") {
+      messagesEl.textContent = "";
+      addMessage("system", "You are now chatting with a stranger. Say hi!");
+    } else if (next === "left") {
+      addMessage("system", "Stranger left the chat.", true);
+      addEndCard();
+    } else if (next === "ended") {
+      addMessage("system", opts.note || "You ended the chat.");
+      addEndCard();
+    }
+
+    var live = next === "connected";
+    input.disabled = !live;
+    sendBtn.disabled = !live || !input.value.trim();
+    btnAttach.disabled = !live;
+    btnNext.disabled = next === "searching";
+    btnReport.disabled = !hadPartner;
+    btnBlock.disabled = !hadPartner;
+    btnEnd.querySelector(".mi-label").textContent = next === "searching" ? "Cancel search" : live ? "End chat" : "Back to home";
+    if (!live) input.value = "";
+    autoGrow();
+    paintReceipt();
+  }
+
+  function addEndCard() {
+    var card = document.createElement("div");
+    card.className = "end-card card";
+    var p = document.createElement("p");
+    p.textContent = "Chat over. Talk to someone new?";
+    var row = document.createElement("div");
+    row.className = "row";
+    var home = document.createElement("button");
+    home.type = "button"; home.className = "btn btn-ghost"; home.textContent = "Home";
+    home.addEventListener("click", goHome);
+    var again = document.createElement("button");
+    again.type = "button"; again.className = "btn btn-primary"; again.textContent = "New chat";
+    again.addEventListener("click", findStranger);
+    row.appendChild(home); row.appendChild(again);
+    card.appendChild(p); card.appendChild(row);
+    messagesEl.appendChild(card);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function endChat(note) {
+    gen++;
+    if (socket && socket.connected) socket.disconnect();  // the partner gets "partner-left"
+    setState("ended", { note: note });
+  }
+
+  function goHome() {
+    gen++;
+    if (socket) socket.disconnect();
+    state = "idle";
+    show("home");
+    pollOnline();
+  }
+
+  /* ================= Next: tap twice (or Esc twice) ================= */
+  var armedUntil = 0;
+  var armTimer = null;
+  function armNext() {
+    armedUntil = Date.now() + 3000;
+    btnNext.classList.add("is-armed");
+    btnNext.textContent = "Sure?";
+    btnNext.setAttribute("aria-label", "Tap again to skip to the next stranger");
+    clearTimeout(armTimer);
+    armTimer = setTimeout(disarmNext, 3000);
+  }
+  function disarmNext() {
+    armedUntil = 0;
+    clearTimeout(armTimer);
+    btnNext.classList.remove("is-armed");
+    btnNext.textContent = "Next";
+    btnNext.setAttribute("aria-label", "Next stranger");
+  }
+  function nextPressed(byKey) {
+    if (btnNext.disabled) return;
+    if (state === "connected" && Date.now() > armedUntil) {
+      armNext();
+      if (byKey) toast("Really disconnect? Press Esc again for the next stranger.");
+      return;
+    }
+    disarmNext();
+    findStranger();
+  }
+  btnNext.addEventListener("click", function () { nextPressed(false); });
+  window.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape" || screens.chat.hidden || state === "searching" || state === "idle") return;
+    if (!menu.hidden || document.querySelector("dialog[open]")) return;
+    if (replyBar && !replyBar.hidden) { cancelReply(); return; }  // Esc first closes the reply bar
+    e.preventDefault();
+    nextPressed(true);
+  }, true);
+
+  /* ================= chat options menu ================= */
+  var menuBtn = $("menu-btn");
+  var menu = $("chat-menu");
+  function setMenu(open) {
+    menu.hidden = !open;
+    menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) { var first = menu.querySelector("button:not(:disabled)"); if (first) first.focus(); }
+  }
+  menuBtn.addEventListener("click", function (e) { e.stopPropagation(); setMenu(menu.hidden); });
+  menu.addEventListener("click", function (e) {
+    var b = e.target.closest("button");
+    if (b && !b.classList.contains("theme-switch")) setMenu(false);
+  });
+  document.addEventListener("click", function (e) {
+    if (!menu.hidden && !e.target.closest(".menu-wrap")) setMenu(false);
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !menu.hidden) { setMenu(false); menuBtn.focus(); }
+  });
+
+  btnEnd.addEventListener("click", function () {
+    if (state === "connected") endChat();
+    else goHome();
+  });
+
+  /* ================= composer ================= */
+  function autoGrow() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 120) + "px";
+  }
+
+  var composing = false;
+  input.addEventListener("compositionstart", function () { composing = true; });
+  input.addEventListener("compositionend", function () { composing = false; });
+  var touchKeys = window.matchMedia && matchMedia("(pointer: coarse)").matches;
+  function clearInput() {
+    if (composing || touchKeys) {
+      input.blur(); input.value = ""; input.focus();
+      composing = false;
+    } else {
+      input.value = "";
+    }
+  }
+
+  function markBanglaInput() { /* kept for parity with the original look */ }
+
+  input.addEventListener("input", function () {
+    input.classList.toggle("is-bn", BN.test(input.value));
+    sendBtn.disabled = state !== "connected" || !input.value.trim();
+    autoGrow();
+    var now = Date.now();
+    if (state === "connected" && input.value.trim() && now - lastTypingSent > 2000 && socket) {
+      lastTypingSent = now;
+      socket.emit("typing", true);
+    }
+  });
+  setInterval(function () {
+    if (state === "connected" && lastTypingSent && Date.now() - lastTypingSent > 1400 && socket) {
+      socket.emit("typing", false);
+      lastTypingSent = 0;
+    }
+  }, 700);
+
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      $("composer").requestSubmit();
+    }
+  });
+
+  $("composer").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var text = input.value.trim();
+    if (state !== "connected" || !text || !socket) return;
+    var payload = { text: text, id: newId() };
+    if (replyTo) payload.reply = { id: replyTo.id, who: replyTo.who, text: shortText(replyTo.text, 120) };
+    socket.emit("chatMessage", payload);
+    var mine = addMessage("me", text, false, replyTo);
+    setId(mine, payload.id);
+    cancelReply();
+    sound("send");
+    clearInput();
+    sendBtn.disabled = true;
+    lastTypingSent = 0;
+    if (socket) socket.emit("typing", false);
+    autoGrow();
+    input.focus();
+    paintReceipt();
+  });
+
+  /* ================= read receipts (visibility-aware) ================= */
+  var lastSeenEmit = 0;
+  var seenPending = false;
+  var seenTimeout = null;
+  function notifySeen() {
+    if (document.visibilityState === "visible") {
+      seenPending = false;
+      var now = Date.now();
+      var wait = Math.max(0, 400 - (now - lastSeenEmit));
+      clearTimeout(seenTimeout);
+      seenTimeout = setTimeout(function () {
+        lastSeenEmit = Date.now();
+        if (socket) socket.emit("message-seen");
+      }, wait);
+    } else {
+      seenPending = true;
+    }
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible" && seenPending) {
+      seenPending = false;
+      clearTimeout(seenTimeout);
+      seenTimeout = setTimeout(function () {
+        lastSeenEmit = Date.now();
+        if (socket) socket.emit("message-seen");
+      }, 150);
+    }
+  });
+
+  /* A small "Sent" or "Seen" line under my latest message. */
+  var receiptEl = document.createElement("div");
+  receiptEl.className = "receipt";
+  function paintReceipt() {
+    var mine = messagesEl.querySelectorAll(".msg-me");
+    var last = mine[mine.length - 1];
+    if (!last || (state !== "connected" && state !== "left" && state !== "ended")) { receiptEl.remove(); return; }
+    var seen = last.classList.contains("is-seen");
+    receiptEl.textContent = seen ? "Seen" : "Sent";
+    receiptEl.classList.toggle("is-seen", seen);
+    if (receiptEl.previousElementSibling !== last) last.after(receiptEl);
+  }
+
+  /* ================= reactions and replies (Messenger-style) ================= */
+  var EMOJI = { laugh: "\uD83D\uDE02", heart: "\uD83E\uDD0D", wow: "\uD83D\uDE2E", sad: "\uD83D\uDE22", angry: "\uD83D\uDE20", fire: "\uD83D\uDD25", like: "\uD83D\uDC4D", rofl: "\uD83E\uDD23" };
+  var EMOJI_ORDER = ["laugh", "heart", "wow", "sad", "angry", "like"];
+
+  var msgSeq = 0;
+  var msgEls = {};                  // id -> message element currently on screen
+  function newId() { return "m" + (++msgSeq) + "-" + Math.random().toString(36).slice(2, 7); }
+
+  function setId(el, id) {
+    el.setAttribute("data-id", String(id));
+    if (!el.querySelector(".reply-btn")) {
+      var rb = document.createElement("button");
+      rb.type = "button";
+      rb.className = "reply-btn";
+      rb.tabIndex = -1;
+      rb.title = "Reply";
+      rb.setAttribute("aria-label", "Reply");
+      rb.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z" fill="currentColor"/></svg>';
+      el.appendChild(rb);
+    }
+    el.tabIndex = 0;  // keyboard users can reach the message and press Enter to react
+    msgEls[id] = el;
+  }
+
+  function shortText(t, max) {
+    t = String(t || "").replace(/\s+/g, " ").trim();
+    return t.length > max ? t.slice(0, max - 1) + "\u2026" : t;
+  }
+  function whoOf(el) { return el.classList.contains("msg-me") ? "You" : "Stranger"; }
+  function flipWho(w) { return w === "You" ? "Stranger" : "You"; }
+  function flipReply(r) { return { id: r.id, who: flipWho(r.who), text: r.text }; }
+
+  /* Text of a message for quotes and the reply bar (a file quotes its name). */
+  function textOf(el) {
+    var t = el.querySelector(".txt");
+    if (t) return t.textContent;
+    var fc = el.querySelector(".file-chip span");
+    if (fc) return fc.textContent;
+    var img = el.querySelector("img.media, video.media");
+    if (img) return (img.alt && img.alt !== "") ? img.alt : "Photo";
+    return "Message";
+  }
+
+  /* The small quote shown inside a reply. */
+  function quoteEl(reply) {
+    var q = document.createElement("span");
+    q.className = "quote";
+    q.setAttribute("data-to", String(reply.id));
+    var src = msgEls[reply.id];
+    var who = document.createElement("b");
+    who.textContent = src ? whoOf(src) : (reply.who || "Message");
+    q.appendChild(who);
+    var t = document.createElement("span");
+    t.textContent = shortText(src ? textOf(src) : (reply.text || ""), 120);
+    if (t.textContent && BN.test(t.textContent)) t.lang = "bn";
+    q.appendChild(t);
+    return q;
+  }
+
+  /* ---- reply: the bar above the composer ---- */
+  var replyBar = $("reply-bar");
+  var replyTo = null;   // { id, who, text } while a reply is being composed
+
+  function startReply(el) {
+    if (!el || state !== "connected") return;
+    var id = el.getAttribute("data-id");
+    if (!id) return;
+    replyTo = { id: id, who: whoOf(el), text: textOf(el) };
+    $("reply-who").textContent = "Replying to " + (whoOf(el) === "You" ? "yourself" : "Stranger");
+    $("reply-text").textContent = shortText(replyTo.text, 120);
+    replyBar.hidden = false;
+    closeReactBar();
+    input.focus();
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+  function cancelReply() {
+    replyTo = null;
+    if (replyBar) replyBar.hidden = true;
+  }
+  $("reply-x").addEventListener("click", function () { cancelReply(); input.focus(); });
+
+  /* Swipe a message to the right on a phone. A short swipe does nothing; scrolling still works. */
+  var swipe = null;
+  messagesEl.addEventListener("pointerdown", function (e) {
+    if (e.pointerType === "mouse" || state !== "connected") return;
+    var el = e.target.closest(".msg[data-id]");
+    if (el) swipe = { el: el, x: e.clientX, y: e.clientY, dx: 0, on: false, id: e.pointerId };
+  });
+  messagesEl.addEventListener("pointermove", function (e) {
+    if (!swipe || e.pointerId !== swipe.id) return;
+    var dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
+    if (!swipe.on) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { swipe = null; return; }
+      if (dx > 12 && dx > Math.abs(dy) * 1.5) { swipe.on = true; swipe.el.classList.add("is-swiping"); closeReactBar(); }
+      else return;
+    }
+    swipe.dx = Math.max(0, Math.min(dx - 12, 80));
+    swipe.el.style.transform = "translateX(" + swipe.dx + "px)";
+    swipe.el.classList.toggle("swipe-ready", swipe.dx >= 56);
+  });
+  function endSwipe() {
+    if (!swipe) return;
+    var s = swipe;
+    swipe = null;
+    if (!s.on) return;
+    s.el.classList.remove("is-swiping", "swipe-ready");
+    s.el.style.transform = "";
+    s.el._swiped = Date.now();  // the tap that ends a swipe does not open the emoji bar
+    if (s.dx >= 56) {
+      startReply(s.el);
+      try { if (navigator.vibrate) navigator.vibrate(10); } catch (x) { /* not supported */ }
+    }
+  }
+  messagesEl.addEventListener("pointerup", endSwipe);
+  messagesEl.addEventListener("pointercancel", endSwipe);
+
+  /* ---- reactions: the emoji badge under a message ---- */
+  function setReacts(el, react) {
+    react = react || {};
+    el._react = { me: EMOJI[react.me] ? react.me : null, them: EMOJI[react.them] ? react.them : null };
+    var box = el.querySelector(".reacts");
+    var list = [];
+    if (el._react.them) list.push(el._react.them);
+    if (el._react.me) list.push(el._react.me);
+    if (!list.length) {
+      if (box) box.remove();
+      el.classList.remove("has-react");
+      return;
+    }
+    if (!box) {
+      box = document.createElement("span");
+      box.className = "reacts";
+      el.appendChild(box);
+    }
+    var txt = list.length === 2 && list[0] === list[1] ? EMOJI[list[0]] + "2" : list.map(function (k) { return EMOJI[k]; }).join("");
+    if (box.textContent !== txt) {
+      box.textContent = txt;
+      // Pop the new reaction in (CSS animation, replayed by removing and adding the class).
+      box.classList.remove("is-pop"); void box.offsetWidth; box.classList.add("is-pop");
+    }
+    box.title = (el._react.me ? "You: " + EMOJI[el._react.me] : "") + (el._react.me && el._react.them ? ", " : "") + (el._react.them ? "Stranger: " + EMOJI[el._react.them] : "");
+    el.classList.add("has-react");
+  }
+
+  /* Tap a message to react. Tap the same emoji again to remove it. */
+  var reactBar = document.createElement("div");
+  reactBar.className = "react-bar";
+  reactBar.setAttribute("role", "menu");
+  reactBar.hidden = true;
+  var reactTarget = null;
+  EMOJI_ORDER.forEach(function (k) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.setAttribute("data-react", k);
+    b.setAttribute("aria-label", "React " + k);
+    b.textContent = EMOJI[k];
+    reactBar.appendChild(b);
+  });
+  // Reply sits at the end of the same bar, so a click or tap on a message offers both.
+  var barReply = document.createElement("button");
+  barReply.type = "button";
+  barReply.className = "bar-reply";
+  barReply.setAttribute("role", "menuitem");
+  barReply.setAttribute("aria-label", "Reply");
+  barReply.title = "Reply";
+  barReply.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z" fill="currentColor"/></svg>';
+  reactBar.appendChild(barReply);
+  document.body.appendChild(reactBar);
+
+  function closeReactBar() { reactBar.hidden = true; reactTarget = null; }
+
+  /* Opens (or closes, if already open) the emoji bar above a message. */
+  function openReactBar(el, byKeyboard) {
+    if (reactTarget === el) { closeReactBar(); if (byKeyboard) el.focus(); return; }
+    reactTarget = el;
+    var mine = el._react && el._react.me;
+    reactBar.querySelectorAll("button").forEach(function (b) {
+      b.classList.toggle("on", b.getAttribute("data-react") === mine);
+    });
+    reactBar.hidden = false;
+    var r = el.getBoundingClientRect();
+    var w = reactBar.offsetWidth, h = reactBar.offsetHeight;
+    var left = el.classList.contains("msg-me") ? r.right - w : r.left;
+    left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
+    var top = r.top - h - 8;
+    if (top < 8) top = r.bottom + 8;
+    reactBar.style.left = left + "px";
+    reactBar.style.top = top + "px";
+    if (byKeyboard) (reactBar.querySelector("button.on") || reactBar.querySelector("button")).focus();
+  }
+
+  /* Keyboard inside the bar: arrows move, Escape goes back to the message, Tab away closes it. */
+  reactBar.addEventListener("keydown", function (e) {
+    var btns = Array.prototype.slice.call(reactBar.querySelectorAll("button"));
+    var i = btns.indexOf(document.activeElement);
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      btns[(i + (e.key === "ArrowRight" ? 1 : btns.length - 1)) % btns.length].focus();
+    } else if (e.key === "Escape") {
+      e.stopPropagation();
+      var el = reactTarget;
+      closeReactBar();
+      if (el) el.focus();
+    }
+  });
+  reactBar.addEventListener("focusout", function (e) {
+    if (!reactBar.hidden && (!e.relatedTarget || !reactBar.contains(e.relatedTarget))) closeReactBar();
+  });
+
+  reactBar.addEventListener("click", function (e) {
+    if (e.target.closest(".bar-reply")) {
+      e.stopPropagation();
+      var target = reactTarget;
+      closeReactBar();
+      startReply(target);
+      return;
+    }
+    var b = e.target.closest("button[data-react]");
+    if (!b || !reactTarget) return;
+    e.stopPropagation();
+    var el = reactTarget;
+    closeReactBar();
+    if (e.detail === 0) el.focus();  // chosen with the keyboard: go back to the message
+    var old = el._react || {};
+    var pick = b.getAttribute("data-react");
+    var next = old.me === pick ? "" : pick;
+    setReacts(el, { me: next || null, them: old.them });
+    if (socket && socket.connected) socket.emit("messageReaction", { id: el.getAttribute("data-id"), emoji: next });
+  });
+
+  document.addEventListener("click", function (e) {
+    if (!reactBar.hidden && !e.target.closest(".react-bar")) closeReactBar();
+  });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeReactBar(); });
+  messagesEl.addEventListener("scroll", closeReactBar, { passive: true });
+  window.addEventListener("resize", closeReactBar);
+
+  /* Click a message to react; click a quote to jump to it; the reply button replies. */
+  messagesEl.addEventListener("click", function (e) {
+    var q = e.target.closest(".quote");
+    if (q) {
+      e.stopPropagation();
+      var to = msgEls[q.getAttribute("data-to")];
+      if (to) {
+        to.scrollIntoView({ block: "center", behavior: "smooth" });
+        to.classList.remove("is-flash"); void to.offsetWidth; to.classList.add("is-flash");
+      }
+      return;
+    }
+    var rb = e.target.closest(".reply-btn");
+    if (rb) { e.stopPropagation(); startReply(rb.closest(".msg[data-id]")); return; }
+    var el = e.target.closest(".msg[data-id]");
+    if (!el || state !== "connected") return;
+    if (el._swiped && Date.now() - el._swiped < 500) return;
+    var sel = window.getSelection && String(window.getSelection());
+    if (sel) return;
+    if (e.target.closest("video, audio, a, img, .file-chip")) return;  // keep media and links natural
+    e.stopPropagation();
+    openReactBar(el, false);
+  });
+
+  /* Keyboard: R replies to the focused message, Enter or Space opens the emoji bar. */
+  messagesEl.addEventListener("keydown", function (e) {
+    var el = e.target;
+    if ((e.key === "r" || e.key === "R") && el.matches && el.matches(".msg[data-id]") && state === "connected" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      startReply(el);
+      return;
+    }
+    if ((e.key !== "Enter" && e.key !== " ") || !el.matches || !el.matches(".msg[data-id]") || state !== "connected") return;
+    e.preventDefault();
+    openReactBar(el, true);
+  });
+
+  /* ================= file attachments ================= */
+  btnAttach.addEventListener("click", function () { fileInput && fileInput.click(); });
+
+  fileInput.addEventListener("change", function () {
+    var file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    if (state !== "connected" || !socket) { fileInput.value = ""; return; }
+    if (file.size > MAX_FILE_MB * 1024 * 1024) {
+      if (!confirm("File is large (over " + MAX_FILE_MB + " MB) and may take time to send. Continue?")) {
+        fileInput.value = "";
+        return;
+      }
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var arrayBuffer = reader.result;
+      var fid = newId();
+      socket.emit("chatMessage", {
+        file: { name: file.name, type: file.type, size: file.size, data: arrayBuffer },
+        id: fid
+      });
+      var url = URL.createObjectURL(new Blob([arrayBuffer], { type: file.type }));
+      var fel = addFileMessage("me", { name: file.name, type: file.type, size: file.size, url: url });
+      setId(fel, fid);
+      sound("send");
+      paintReceipt();
+    };
+    reader.onerror = function () { toast("Could not read the file."); };
+    reader.readAsArrayBuffer(file);
+    fileInput.value = "";
+  });
+
+  function receiveFile(f, id) {
+    try {
+      var blob = new Blob([f.data], { type: f.type });
+      var url = URL.createObjectURL(blob);
+      var el = addFileMessage("them", { name: f.name, type: f.type, size: f.size, url: url });
+      if (id) setId(el, id);
+    } catch (e) {
+      addMessage("system", "Stranger sent a file, but it could not be shown.", true);
+    }
+  }
+
+  function addFileMessage(kind, f) {
+    var el = document.createElement("div");
+    el.className = "msg msg-" + kind;
+    if (BN.test(f.name)) { el.classList.add("is-bn"); el.lang = "bn"; }
+    var body = document.createElement("div");
+    body.className = "file-attachment";
+
+    if (f.type && f.type.indexOf("image/") === 0) {
+      var img = document.createElement("img");
+      img.className = "media";
+      img.src = f.url; img.alt = f.name;
+      img.addEventListener("click", function () { viewFullscreen(f.url, f.name, "image"); });
+      body.appendChild(img);
+    } else if (f.type && f.type.indexOf("video/") === 0) {
+      var v = document.createElement("video");
+      v.className = "media"; v.src = f.url; v.controls = true; v.playsInline = true;
+      v.addEventListener("click", function (e) { if (e.target === v) viewFullscreen(f.url, f.name, "video"); });
+      body.appendChild(v);
+    } else if (f.type === "application/pdf") {
+      var pa = document.createElement("a");
+      pa.className = "file-chip";
+      pa.href = "#";
+      pa.innerHTML = "&#128196; <span></span>";
+      pa.querySelector("span").textContent = f.name;
+      pa.addEventListener("click", function (e) { e.preventDefault(); viewFullscreen(f.url, f.name, "pdf"); });
+      body.appendChild(pa);
+    } else {
+      var a = document.createElement("a");
+      a.className = "file-chip";
+      a.href = f.url; a.download = f.name;
+      a.innerHTML = "&#128206; <span></span>";
+      a.querySelector("span").textContent = f.name + " (" + (f.size / 1024 / 1024).toFixed(2) + " MB)";
+      body.appendChild(a);
+    }
+    el.appendChild(body);
+    appendBubble(el);
+    return el;
+  }
+
+  /* Fullscreen viewer for images, videos and PDFs. */
+  function viewFullscreen(url, name, kind) {
+    var old = document.querySelector(".fs-viewer");
+    if (old) old.remove();
+    var box = document.createElement("div");
+    box.className = "fs-viewer";
+    var close = document.createElement("button");
+    close.type = "button";
+    close.className = "fs-close";
+    close.setAttribute("aria-label", "Close");
+    close.innerHTML = "&times;";
+    close.addEventListener("click", function () { box.remove(); });
+    box.appendChild(close);
+    var label = document.createElement("p");
+    label.className = "fs-name";
+    label.textContent = name || "";
+    box.appendChild(label);
+    if (kind === "image") {
+      var img = document.createElement("img");
+      img.src = url; img.alt = name;
+      box.appendChild(img);
+    } else if (kind === "video") {
+      var v = document.createElement("video");
+      v.src = url; v.controls = true; v.autoplay = true; v.playsInline = true;
+      box.appendChild(v);
+      v.addEventListener("click", function (e) { e.stopPropagation(); });
+    } else {
+      var frame = document.createElement("iframe");
+      frame.src = url;
+      frame.title = name;
+      box.appendChild(frame);
+    }
+    box.addEventListener("click", function (e) { if (e.target === box || e.target.classList.contains("fs-name")) box.remove(); });
+    document.body.appendChild(box);
+    var onEsc = function (e) { if (e.key === "Escape") { box.remove(); document.removeEventListener("keydown", onEsc, true); } };
+    document.addEventListener("keydown", onEsc, true);
+  }
+
+  /* ================= report and block ================= */
+  var dlgReport = $("dlg-report");
+  var dlgBlock = $("dlg-block");
+  document.querySelectorAll("[data-close]").forEach(function (el) {
+    el.addEventListener("click", function () { el.closest("dialog").close(); });
+  });
+  btnReport.addEventListener("click", function () { if (!btnReport.disabled) dlgReport.showModal(); });
+  dlgReport.addEventListener("close", function () {
+    var reason = dlgReport.returnValue;
+    dlgReport.returnValue = "";
+    if (["spam", "harassment", "underage"].indexOf(reason) < 0) return;
+    gen++;
+    btnReport.disabled = true;
+    toast("Report noted. Finding someone new...");
+    findStranger();
+  });
+  btnBlock.addEventListener("click", function () { if (!btnBlock.disabled) dlgBlock.showModal(); });
+  dlgBlock.addEventListener("close", function () {
+    if (dlgBlock.returnValue !== "block") return;
+    dlgBlock.returnValue = "";
+    gen++;
+    btnBlock.disabled = true;
+    toast("Chat ended. Finding someone new...");
+    findStranger();
+  });
+
+  /* ================= online count ================= */
+  function showOnline(n) {
+    countTo($("online-count"), Math.max(n, 1));
+    $("online").hidden = false;
+    countTo($("home-online-count"), n);
+    $("home-online").hidden = n < 1;
+    $("home-online-word").textContent = n === 1 ? "stranger online now" : "strangers online now";
+  }
+  function countTo(el, n) {
+    if (!el) return;
+    var from = Number(el.getAttribute("data-n")) || 0;
+    el.setAttribute("data-n", String(n));
+    var fmt = function (v) { return v.toLocaleString("en-US"); };
+    if (from === n || window.matchMedia("(prefers-reduced-motion: reduce)").matches) { el.textContent = fmt(n); return; }
+    var start = performance.now();
+    (function step(t) {
+      var k = Math.min(1, (t - start) / 700);
+      el.textContent = fmt(Math.round(from + (n - from) * (1 - Math.pow(1 - k, 3))));
+      if (k < 1) requestAnimationFrame(step);
+    })(start);
+  }
+
+  /* While the home screen is open, poll the REST endpoint (no socket needed). */
+  function pollOnline() {
+    fetch("/api/online-count", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (j) {
+      if (typeof j.online === "number") showOnline(j.online);
+    }).catch(function () { /* the chat header count comes from the socket */ });
+  }
+  pollOnline();
+  setInterval(function () {
+    if (document.hidden || !screens.home.hidden || !screens.gate.hidden) pollOnline();
+  }, 10000);
+
+  /* ================= connection banner ================= */
+  var bannerEl = $("net-banner");
+  var bannerTimer = null;
+  function banner(kind) {
+    var text = { connected: "Connected", lost: "Connection lost. Reconnecting...", back: "Back online" }[kind];
+    if (!text || (kind === "back" && !bannerEl.classList.contains("is-lost"))) return;
+    clearTimeout(bannerTimer);
+    bannerEl.textContent = text;
+    bannerEl.className = "net-banner is-" + kind;
+    bannerEl.hidden = false;
+    if (kind !== "lost") bannerTimer = setTimeout(hideBanner, 2200);
+  }
+  function hideBanner() { bannerEl.hidden = true; bannerEl.className = "net-banner"; }
+  window.addEventListener("offline", function () { if (state === "searching" || state === "connected") banner("lost"); });
+
+  /* ================= sounds ================= */
+  var soundOn = false;
+  try { soundOn = localStorage.getItem("ts_sound") === "on"; } catch (e) {}
+  var audioCtx = null;
+  var soundBtn = $("sound-btn");
+  function paintSoundBtn() {
+    soundBtn.setAttribute("aria-pressed", soundOn ? "true" : "false");
+    soundBtn.querySelector(".mi-label").textContent = soundOn ? "Sound: on" : "Sound: off";
+  }
+  paintSoundBtn();
+  soundBtn.addEventListener("click", function () {
+    soundOn = !soundOn;
+    try { localStorage.setItem("ts_sound", soundOn ? "on" : "off"); } catch (e) {}
+    paintSoundBtn();
+    if (soundOn) sound("send");
+  });
+  function unlockAudio() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!audioCtx) { try { audioCtx = new AC(); } catch (e) { return; } }
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  }
+  document.addEventListener("pointerdown", unlockAudio, { passive: true });
+  document.addEventListener("keydown", unlockAudio);
+  function tone(freq, start, dur, vol, type) {
+    var t = audioCtx.currentTime + start;
+    var osc = audioCtx.createOscillator();
+    var gain = audioCtx.createGain();
+    osc.type = type || "sine";
+    osc.frequency.setValueAtTime(freq, t);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+  }
+  function sound(kind) {
+    if (!soundOn || !audioCtx || audioCtx.state !== "running") return;
+    if (kind === "send") { tone(660, 0, 0.09, 0.08); tone(990, 0.05, 0.1, 0.06); }
+    else if (kind === "receive") { tone(880, 0, 0.14, 0.09); tone(1320, 0.09, 0.18, 0.07); }
+    else if (kind === "typing") { tone(1200, 0, 0.04, 0.03, "triangle"); tone(1500, 0.07, 0.04, 0.025, "triangle"); }
+    else if (kind === "match") { tone(523, 0, 0.12, 0.08); tone(659, 0.1, 0.12, 0.08); tone(784, 0.2, 0.2, 0.08); }
+  }
+
+  /* ================= light and dark mode ================= */
+  function paintTheme() {
+    var dark = document.documentElement.getAttribute("data-theme") === "dark";
+    document.querySelectorAll(".theme-btn").forEach(function (b) {
+      if (b.classList.contains("theme-switch")) b.setAttribute("aria-checked", dark ? "true" : "false");
+      else b.setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode");
+    });
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", dark ? "#0c1512" : "#eef5f1");
+  }
+  document.querySelectorAll(".theme-btn").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var dark = document.documentElement.getAttribute("data-theme") !== "dark";
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+      try { localStorage.setItem("ts_theme", dark ? "dark" : "light"); } catch (e) {}
+      paintTheme();
+    });
+  });
+  paintTheme();
+
+  /* ================= toast ================= */
+  var toastEl = $("toast");
+  var toastTimer;
+  function toast(text) {
+    toastEl.textContent = text;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.hidden = true; }, 2600);
+  }
+
+  /* ================= title alerts while away ================= */
+  var baseTitle = document.title;
+  var awayCount = 0;
+  function isAway() { return document.hidden || (document.hasFocus && !document.hasFocus()); }
+  function alertAway(kind, n) {
+    if (!isAway()) return;
+    if (kind === "message") {
+      awayCount += n || 1;
+      document.title = "(" + awayCount + ") New message \u00b7 Ochena";
+    }
+  }
+  function backHere() {
+    if (isAway()) return;
+    awayCount = 0;
+    if (document.title !== baseTitle) document.title = baseTitle;
+  }
+  window.addEventListener("focus", backHere);
+  document.addEventListener("visibilitychange", backHere);
+
+  /* Initial paint */
+  setState("idle");
+})();
