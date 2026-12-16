@@ -13,6 +13,8 @@ Talk to one random stranger. Ochena is an anonymous, one-on-one text chat that p
 - **Reply to a message**: the quoted message appears inside your bubble, and clicking a quote jumps back to the original. Swipe a message to the right on a phone to reply.
 - **Typing indicator** and **read receipts** (Sent / Seen).
 - **File sharing**: images, video, PDF and any file up to 80 MB, rendered inline with a fullscreen viewer.
+- **Matchmaking scope** — on the rules screen, choose **🌍 Worldwide** (meet anyone) or **🇧🇩 Only Bangladesh** (meet only people whose connection is in Bangladesh). The choice is remembered in the browser, and both sides' choices are enforced: someone who chose "Only Bangladesh" is never matched with a person outside Bangladesh, even if that person chose Worldwide.
+- **Stranger's country flag** — when two people from different countries are matched, each sees a small flag and country pill in the chat header (for example "From Bangladesh"), plus a flag on the first system line. People in the same country see no flag. A VPN shows the VPN's country.
 - **Next stranger** with one tap (tap twice to confirm), **report** and **block**.
 - **Light and dark mode**, mobile-first layout that also works on desktop.
 - **Live online counter** on the home page.
@@ -49,6 +51,8 @@ Then open <http://localhost:3000>. To test the chat, open a second browser windo
 
 Optional matchmaking signals (sent by the client): interests (comma-separated keywords), country, identity and "looking for" filters — used to prefer similar strangers, with random fallback.
 
+The country of every visitor is detected **server-side**: a CDN country header (`cf-ipcountry`, as set by Cloudflare) wins when present; otherwise the connection IP is looked up (ipapi.co, then ipinfo.io, then ipwho.is). Clients cannot fake it: the "Only Bangladesh" scope (`matchCountry: "BD"`) only ever pairs two connections that the server itself placed in Bangladesh.
+
 ## Project structure
 
 ```
@@ -71,8 +75,8 @@ ochena/
 
 | Event | Direction | Payload |
 | --- | --- | --- |
-| `newMatch` / `setInterests` | client → server | start matchmaking (interests optional) |
-| `partner` / `searching` / `clearChat` | server → client | match found / still looking / wipe the old conversation |
+| `newMatch` / `setInterests` | client → server | start matchmaking. `newMatch` carries the gate-screen scope: `{ matchCountry: "BD" }` for Only Bangladesh, `{ matchCountry: "" }` for Worldwide |
+| `partner` / `searching` / `clearChat` | server → client | match found / still looking / wipe the old conversation. `partner` carries `{ country, countryCode, you: { country, countryCode }, interests }` — the stranger's country plus your own, so the header flag pill appears only when the two differ |
 | `chatMessage` | both ways | `{ id, text, reply?: { id, who, text } }` or `{ id, file: { name, type, size, data } }` |
 | `messageReaction` | both ways | `{ id, emoji }` — emoji name or `""` to remove |
 | `typing` / `message-seen` | both ways | typing indicator / read receipt |

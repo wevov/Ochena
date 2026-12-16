@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <link rel="canonical" href="https://ochena-sksj.zai-ai.site/">
-  <meta name="description" content="Chat with one random stranger. Text only, no signup, Bangla or English.">
+  <meta name="description" content="Chat with one random stranger from anywhere in the world. Text only, no signup, Bangla or English.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://ochena-sksj.zai-ai.site/">
   <meta property="og:site_name" content="Ochena">
@@ -27,7 +27,7 @@
   <link rel="icon" href="favicon.ico" sizes="32x32">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
-  <link rel="stylesheet" href="assets/css/style71de.css?v=35">
+  <link rel="stylesheet" href="assets/css/style71de.css?v=37">
 </head>
 <body>
 
@@ -132,6 +132,13 @@
       </ul>
       <p class="note">Chats are deleted when they end. Reported chats are saved so we can review them.</p>
       <form id="gate-form" class="gate-form">
+        <fieldset class="scope card" id="scope">
+          <legend>Who do you want to meet?</legend>
+          <div class="scope-opts">
+            <label class="scope-opt"><input type="radio" name="scope" value="all" checked><span><i aria-hidden="true">🌍</i> Worldwide</span></label>
+            <label class="scope-opt"><input type="radio" name="scope" value="bd"><span><i aria-hidden="true">🇧🇩</i> Only Bangladesh</span></label>
+          </div>
+        </fieldset>
         <label class="check card"><input type="checkbox" id="chk-agree" required>
           <span>I am <b>18 or older</b> and agree to the rules, <a href="terms.html" target="_blank" rel="noopener">Terms</a> and <a href="privacy.html" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>
         <div id="bot-check" class="bot-check" hidden></div>
@@ -147,7 +154,7 @@
       <div class="logo logo-sm" aria-hidden="true"><span class="dot dot-a"></span><span class="dot dot-b"></span></div>
       <div class="head-text">
         <p class="status" id="status" role="status" aria-live="polite">Looking for a stranger...</p>
-        <span class="online" id="online" hidden><i aria-hidden="true"></i><b id="online-count">0</b> online</span>
+        <span class="head-sub"><span class="peer-cc" id="peer-cc" hidden></span><span class="online" id="online" hidden><i aria-hidden="true"></i><b id="online-count">0</b> online</span></span>
       </div>
       <div class="menu-wrap">
         <button type="button" class="icon-btn" id="menu-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="chat-menu" aria-label="Chat options">
@@ -234,7 +241,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="assets/js/chat.js?v=4"></script>
+  <script src="assets/js/chat.js?v=6"></script>
 </body>
 
 </html>

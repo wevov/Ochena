@@ -8,10 +8,15 @@
  *  - Static hosting for all Ochena pages (index, help, terms, privacy, etc.)
  *  - Socket.IO real-time signaling
  *  - Random matchmaking by interests + country
+ *  - Matchmaking scope from the gate screen: Worldwide or Only Bangladesh
+ *    (matchCountry="BD": both sides must be connected from Bangladesh)
+ *  - Stranger's country sent with each match ("partner" event): the header
+ *    shows a flag pill when the two people are in different countries
  *  - WebRTC peer-to-peer video/audio relay
  *  - Text chat + binary file transfer between matched strangers
  *  - Online user count broadcast
- *  - IP-based country detection (ipapi.co + ipinfo.io fallback)
+ *  - IP-based country detection (CDN country header first, then ipapi.co +
+ *    ipinfo.io + ipwho.is fallbacks)
  */
 
 const express = require('express');
@@ -141,6 +146,23 @@ async function detectCountry(socket) {
   if (ip && ip.includes(',')) ip = ip.split(',')[0].trim();
   ip = normalizeIP(ip);
 
+  // A CDN in front of the server (e.g. Cloudflare) already knows the visitor's
+  // country and passes it in a header — the same source twostrangers.bd uses.
+  // When present it wins: no third-party lookup, instant, and VPN users show
+  // the VPN's country.
+  const cdnCountry = String(
+    request.headers['cf-ipcountry'] ||
+    request.headers['x-vercel-ip-country'] ||
+    request.headers['x-geo-country'] || ''
+  ).trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(cdnCountry) && cdnCountry !== 'UN') {
+    socket.countryCode = cdnCountry;
+    socket.country = getCountryName(cdnCountry) || 'Unknown';
+    console.log(`User ${socket.id} country from CDN header: ${socket.country} (${socket.countryCode})`);
+    tryMatchForWaiting(socket);
+    return;
+  }
+
   let country = 'Unknown';
   let countryCode = 'UN';
 
@@ -210,11 +232,16 @@ async function detectCountry(socket) {
     if (socket.countryCode === 'UN') socket.countryCode = countryCode;
   }
   console.log(`User ${socket.id} detected country: ${socket.country} (Code: ${socket.countryCode}) (IP: ${ip})`);
+
+  // If this socket is still waiting for a partner, its now-known country may unlock
+  // a match with another waiting user (e.g. "Only Bangladesh" scope).
+  tryMatchForWaiting(socket);
 }
 
 // Find a partner: prefer same country + shared interest, then any shared interest.
 // New optional filters (only applied when the user supplied them):
-//   matchCountry — only match with partners from this country code (e.g. "US")
+//   matchCountry — only match with partners from this country code (e.g. "BD" for the
+//                  "Only Bangladesh" scope on the gate screen, "" for Worldwide)
 //   identity     — this user's identity (male/female/couple/nonbinary)
 //   lookingFor   — what this user wants to meet ('anyone' or a specific identity)
 function findMatchingUser(socket, interests, location, filters = {}) {
@@ -224,21 +251,24 @@ function findMatchingUser(socket, interests, location, filters = {}) {
   // Checks BOTH directions:
   //   - my filters must accept the candidate partner
   //   - the candidate partner's stored filters must also accept me
-  // This prevents e.g. a country-filtered user from being matched with someone
-  // who didn't pass the filter.
+  // This prevents e.g. a country-filtered user ("Only Bangladesh") from being matched
+  // with someone who didn't pass the filter — in either direction. Geo values are read
+  // from the LIVE socket (not the queue-time snapshot): server-side country detection
+  // may resolve AFTER the user was queued, and the live value is always at least as
+  // fresh as the snapshot captured at setInterests time.
   const passesUserFilters = (u) => {
     if (!u || !u.socket || u.socket.id === socket.id) return false;
     // === My filters vs candidate ===
-    // Country filter: I want partner from matchCountry
-    if (matchCountry && (u.countryCode || 'UN') !== matchCountry) return false;
+    // Country filter: I want a partner from matchCountry (e.g. "Only Bangladesh")
+    if (matchCountry && ((u.socket.countryCode || 'UN') !== matchCountry)) return false;
     // "Looking for" filter — partner's identity must match what I want to meet
     if (lookingFor && lookingFor !== 'anyone' && u.identity && u.identity !== lookingFor) return false;
     // Mutual identity preference — partner must want my identity (or anyone)
     if (identity && u.lookingFor && u.lookingFor !== 'anyone' && u.lookingFor !== identity) return false;
 
     // === Candidate's filters vs me (using my socket's stored values) ===
-    // Candidate wants someone from a specific country?
-    if (u.socket && u.socket.matchCountry && (socket.countryCode || 'UN') !== u.socket.matchCountry) return false;
+    // Candidate wants someone from a specific country (e.g. they chose "Only Bangladesh")?
+    if (u.socket.matchCountry && (socket.countryCode || 'UN') !== u.socket.matchCountry) return false;
     // Candidate wants a specific identity?
     if (u.socket && u.socket.lookingFor && u.socket.lookingFor !== 'anyone'
         && socket.identity && socket.identity !== u.socket.lookingFor) return false;
@@ -246,10 +276,10 @@ function findMatchingUser(socket, interests, location, filters = {}) {
     return true;
   };
 
-  // 1) Best: same country + shared interest + passes filters
+  // 1) Best: same country + shared interest + passes filters (live geo values)
   let partnerIndex = waitingUsers.findIndex(
     u => passesUserFilters(u) &&
-         u.country === location.country &&
+         u.socket.country === socket.country &&
          u.interests.some(i => interests.includes(i))
   );
   // 2) Same shared interest + passes filters (any country)
@@ -265,10 +295,12 @@ function findMatchingUser(socket, interests, location, filters = {}) {
   if (partnerIndex === -1 && (matchCountry || (lookingFor && lookingFor !== 'anyone') || identity)) {
     partnerIndex = waitingUsers.findIndex(u => passesUserFilters(u));
   }
-  // 4) Last resort: any waiting user with no filters
+  // 4) Last resort: any waiting user. Still passes BOTH users' filters — a
+  //    worldwide user must not be handed to a "Only Bangladesh" waiter outside
+  //    Bangladesh, and vice versa. (Interests are empty in this tier by definition.)
   if (partnerIndex === -1 && (!interests || interests.length === 0)
       && !matchCountry && (!lookingFor || lookingFor === 'anyone') && !identity) {
-    partnerIndex = waitingUsers.findIndex(u => u.socket.id !== socket.id);
+    partnerIndex = waitingUsers.findIndex(u => passesUserFilters(u));
   }
   return partnerIndex;
 }
@@ -287,10 +319,14 @@ function createMatch(user1, user2) {
   // Use the LIVE socket geo values (not the queue-time snapshot): server-side
   // detection may resolve AFTER the user was queued, and the live value is
   // always at least as fresh as the snapshot captured at setInterests time.
+  // "you" tells each side its own country, so the header pill only shows the
+  // stranger's flag when the two people are in DIFFERENT countries (same as
+  // twostrangers.bd).
   user1.socket.emit('partner', {
     id: user2.socket.id,
     country: user2.socket.country || user2.country || 'Unknown',
     countryCode: user2.socket.countryCode || user2.countryCode || 'UN',
+    you: { country: user1.socket.country || user1.country || 'Unknown', countryCode: user1.socket.countryCode || user1.countryCode || 'UN' },
     interests: (user2.interests || []).filter(i => (user1.interests || []).includes(i))
   });
 
@@ -298,10 +334,38 @@ function createMatch(user1, user2) {
     id: user1.socket.id,
     country: user1.socket.country || user1.country || 'Unknown',
     countryCode: user1.socket.countryCode || user1.countryCode || 'UN',
+    you: { country: user2.socket.country || user2.country || 'Unknown', countryCode: user2.socket.countryCode || user2.countryCode || 'UN' },
     interests: (user1.interests || []).filter(i => (user2.interests || []).includes(i))
   });
 
   console.log(`Matched ${user1.socket.id} (${user1.socket.country || user1.country}) with ${user2.socket.id} (${user2.socket.country || user2.country})`);
+}
+
+// A waiting user's country was just detected (server-side geo resolves AFTER the user
+// may already be queued). Their now-known country can unlock a match with another
+// waiting user — e.g. two "Only Bangladesh" strangers who both connected before their
+// geo lookup finished, or a worldwide stranger in Bangladesh matching a BD-scoped
+// waiter. Re-run matchmaking for that one waiting socket.
+function tryMatchForWaiting(socket) {
+  if (socket.partner) return;
+  const i = waitingUsers.findIndex(u => u.socket.id === socket.id);
+  if (i === -1) return;
+  const user = waitingUsers[i];
+  const filters = {
+    matchCountry: socket.matchCountry || '',
+    identity: socket.identity || '',
+    lookingFor: socket.lookingFor || 'anyone'
+  };
+  const partnerIndex = findMatchingUser(
+    socket,
+    user.interests || [],
+    { country: socket.country, countryCode: socket.countryCode },
+    filters
+  );
+  if (partnerIndex !== -1) {
+    console.log(`Country known for waiting user ${socket.id} (${socket.countryCode}) — retrying matchmaking`);
+    createMatch(user, waitingUsers[partnerIndex]);
+  }
 }
 
 // ------------------------------------------------------------------
@@ -380,9 +444,12 @@ io.on('connection', socket => {
     console.log(`User ${socket.id} requested a new match`);
 
     // The client re-sends its current filter selections with newMatch so
-    // mid-session changes (country dropdown, I am / Looking for chips)
-    // apply to THIS match instead of the values captured at connect time.
-    // Payload is optional and validated exactly like setInterests.
+    // mid-session changes (the Worldwide / Only Bangladesh scope on the gate
+    // screen, country dropdown, I am / Looking for chips) apply to THIS match
+    // instead of the values captured at connect time.
+    // Payload is optional and validated exactly like setInterests. The Ochena
+    // gate screen sends { matchCountry: "BD" } for "Only Bangladesh" and
+    // { matchCountry: "" } for "Worldwide".
     if (data && typeof data === 'object') {
       if (typeof data.matchCountry === 'string') socket.matchCountry = data.matchCountry.toUpperCase().slice(0, 2);
       if (typeof data.identity === 'string')     socket.identity = data.identity.toLowerCase();

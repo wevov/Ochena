@@ -44,7 +44,7 @@
     s.on("connect", function () {
       if (state === "searching") {
         banner("back");
-        s.emit("newMatch");
+        s.emit("newMatch", matchPayload());
       }
     });
     s.on("disconnect", function () {
@@ -72,10 +72,11 @@
       msgEls = {};
     });
 
-    s.on("partner", function () {
+    s.on("partner", function (d) {
       if (screens.chat.hidden) return;
       banner("connected");
       setState("connected");
+      showPeer(d && d.countryCode, d && d.you && d.you.countryCode, true);
       sound("match");
     });
 
@@ -128,7 +129,7 @@
     gen++;
     ensureSocket();
     setState("searching");
-    if (socket.connected) socket.emit("newMatch");
+    if (socket.connected) socket.emit("newMatch", matchPayload());
     else socket.connect();  // a manually disconnected socket never auto-reconnects
     // once it opens, the "connect" handler emits newMatch (state is already "searching").
   }
@@ -265,7 +266,7 @@
     box.className = "searching";
     box.innerHTML = '<div class="logo" aria-hidden="true"><span class="dot dot-a"></span><span class="dot dot-b"></span></div>';
     var p = document.createElement("p");
-    p.textContent = "Looking for someone to chat with...";
+    p.textContent = scope === "bd" ? "Looking for someone in Bangladesh to chat with..." : "Looking for someone to chat with...";
     box.appendChild(p);
     var cancel = document.createElement("button");
     cancel.type = "button";
@@ -285,6 +286,68 @@
   };
   function refreshStatus() { if (STATUS[state]) statusEl.textContent = STATUS[state]; }
 
+  /* Stranger's country: a flag and the name in the header when the two people are
+     in different countries (same as twostrangers.bd). The country comes from the
+     server's check of the connection, so a VPN shows the VPN's country. "UN"
+     (not found) is treated as no country. */
+  var peer = { pc: "", mc: "" };
+  function flagOf(cc) {
+    return /^[A-Z]{2}$/.test(cc) ? String.fromCodePoint(127397 + cc.charCodeAt(0), 127397 + cc.charCodeAt(1)) : "";
+  }
+  function countryName(cc) {
+    try { return new Intl.DisplayNames(["en"], { type: "region" }).of(cc) || cc; } catch (e) { return cc; }
+  }
+  function cleanCc(cc) { cc = String(cc || "").toUpperCase(); return /^[A-Z]{2}$/.test(cc) && cc !== "UN" ? cc : ""; }
+  function showPeer(pc, mc, announce) {
+    pc = cleanCc(pc);
+    mc = cleanCc(mc);
+    peer = { pc: pc, mc: mc };
+    var el = $("peer-cc");
+    if (!el) return;
+    var on = !!pc && pc !== mc;
+    el.hidden = !on;
+    if (!on) return;
+    el.textContent = "";
+    var f = document.createElement("span");
+    f.className = "flag"; f.setAttribute("aria-hidden", "true"); f.textContent = flagOf(pc);
+    el.appendChild(f);
+    el.appendChild(document.createTextNode("From " + countryName(pc)));
+    if (!announce) return;
+    // One short line with the flag; the country name is in the header pill.
+    var line = document.createElement("div");
+    line.className = "msg msg-system msg-country";
+    line.appendChild(document.createTextNode("Connected to a stranger "));
+    var f2 = document.createElement("span");
+    f2.className = "flag"; f2.setAttribute("role", "img"); f2.setAttribute("aria-label", "from " + countryName(pc));
+    f2.title = countryName(pc); f2.textContent = flagOf(pc);
+    line.appendChild(f2);
+    var first = messagesEl.querySelector(".msg-system");
+    if (first) messagesEl.replaceChild(line, first); else messagesEl.appendChild(line);
+  }
+
+  /* Who do you want to meet (same as twostrangers.bd): anyone worldwide, or only people in
+     Bangladesh (the server knows the country from the connection). Remembered in this
+     browser. "Only Bangladesh" meets only people whose connection is in Bangladesh. */
+  var scope = "all";
+  try { if (localStorage.getItem("ts_scope") === "bd") scope = "bd"; } catch (e) { /* ignore */ }
+  function paintScope() {
+    document.querySelectorAll('input[name="scope"]').forEach(function (r) { r.checked = r.value === scope; });
+    STATUS.searching = scope === "bd" ? "Looking for a stranger in Bangladesh..." : "Looking for a stranger...";
+  }
+  document.querySelectorAll('input[name="scope"]').forEach(function (r) {
+    r.addEventListener("change", function () {
+      if (!r.checked) return;
+      scope = r.value === "bd" ? "bd" : "all";
+      try { localStorage.setItem("ts_scope", scope); } catch (e) { /* ignore */ }
+      paintScope();
+    });
+  });
+  // The matchmaking filter sent with every newMatch: matchCountry "BD" = only Bangladesh,
+  // "" = anyone worldwide. Sent on every search, so switching the scope also applies to
+  // the next stranger in the same session, and again after a reconnect.
+  function matchPayload() { return { matchCountry: scope === "bd" ? "BD" : "" }; }
+  paintScope();
+
   function setState(next, opts) {
     opts = opts || {};
     state = next;
@@ -300,6 +363,7 @@
     refreshStatus();
 
     if (next === "searching") {
+      showPeer("", "");
       showSearching();
     } else if (next === "connected") {
       messagesEl.textContent = "";
