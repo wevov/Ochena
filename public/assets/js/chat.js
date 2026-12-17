@@ -81,6 +81,10 @@
     });
 
     s.on("partner", function (d) {
+      // A friend the server knows but my list lost (they blocked me, then
+      // unblocked and reached out again): re-add them so the chat shows a
+      // name I can rename, instead of a nameless stranger chat.
+      if (d && d.friend && /^[0-9a-f]{12}$/.test(d.friend)) frAdd(d.friend);
       // A chat with a friend can start from the home screen (an invite was
       // answered): switch to the chat screen and wait for the partner event.
       if (screens.chat.hidden) {
@@ -91,6 +95,8 @@
         setState("searching");
       }
       chatFriendId = d && d.friend && frGet(d.friend) ? d.friend : "";
+      // A friend chat starts with the earlier conversation on screen.
+      if (chatFriendId && s.connected) s.emit("fr:history", { id: chatFriendId });
       STATUS.connected = chatFriendId ? "Chatting with " + frNameOf(chatFriendId) : "Chatting with a stranger";
       banner("connected");
       setState("connected");
@@ -129,6 +135,47 @@
       if (state !== "connected" || !d || !d.id) return;
       var el = msgEls[d.id];
       if (el) setReacts(el, { me: (el._react || {}).me, them: d.emoji && EMOJI[d.emoji] ? d.emoji : null });
+    });
+
+    // The stranger edited a message they already sent: swap the text and mark it.
+    s.on("messageEdit", function (d) {
+      if (state !== "connected" || !d || !d.id || typeof d.text !== "string") return;
+      var el = msgEls[d.id];
+      if (!el) return;
+      if (setMsgText(el, d.text)) markEdited(el);
+    });
+
+    // Friends' conversation history: everything the two of us said before,
+    // shown above the fresh chat. Stranger chats are never kept.
+    s.on("fr:history", function (m) {
+      if (state !== "connected" || !m || !m.msgs || !m.msgs.length) return;
+      if (!chatFriendId || String(m.id || "") !== chatFriendId) return;  // stale reply
+      if (messagesEl.querySelector(".hist-wrap")) return;               // once per chat
+      var wrap = document.createElement("div");
+      wrap.className = "hist-wrap";
+      var div = document.createElement("div");
+      div.className = "msg msg-system msg-hist-div";
+      div.textContent = "Earlier messages with " + frNameOf(chatFriendId);
+      wrap.appendChild(div);
+      m.msgs.forEach(function (e) {
+        if (!e || typeof e.x !== "string") return;
+        var el = document.createElement("div");
+        el.className = "msg " + (e.me ? "msg-me" : "msg-them") + " is-hist";
+        if (BN.test(e.x)) { el.classList.add("is-bn"); el.lang = "bn"; }
+        var t = document.createElement("span");
+        t.className = "txt";
+        t.textContent = e.x;
+        el.appendChild(t);
+        if (e.e) {
+          var em = document.createElement("span");
+          em.className = "edited-mark";
+          em.textContent = "Edited";
+          el.appendChild(em);
+        }
+        wrap.appendChild(el);
+      });
+      messagesEl.insertBefore(wrap, messagesEl.firstChild);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
     });
 
     s.on("message-seen", function () {
@@ -186,7 +233,11 @@
     // A friend invites me to chat.
     s.on("fr:incoming", function (m) {
       var id = String(m && m.id || "");
-      if (!frGet(id) || state === "connected") return;
+      if (!/^[0-9a-f]{12}$/.test(id) || state === "connected") return;
+      // The server only allows invites between friends, so an id that is not
+      // in my list (they blocked me and later unblocked) is a friend I lost
+      // locally: re-add them so the invite card shows and they can be renamed.
+      if (!frGet(id)) frAdd(id);
       frInvited(id);
     });
     // My invite was answered (or could not be delivered).
@@ -221,6 +272,29 @@
     s.on("fr:gone", function (m) {
       var id = String(m && m.id || "");
       if (frGet(id)) { frRemoveLocal(id); toast("This friend is no longer on your list."); }
+    });
+    // I blocked this friend (server confirms): keep the name in the Blocked
+    // list. The tab that tapped Block already moved them; this is for my other
+    // tabs and for the rare case the local move did not happen.
+    s.on("fr:blocked", function (m) {
+      var id = String(m && m.id || "");
+      if (!/^[0-9a-f]{12}$/.test(id)) return;
+      if (frGet(id)) frMoveToBlocked(id);
+    });
+    // My unblock was answered: ok = friends again, the entry moves back to the
+    // friends list. !ok = the friendship expired while blocked (drop it).
+    s.on("fr:unblocked", function (m) {
+      var id = String(m && m.id || "");
+      if (!/^[0-9a-f]{12}$/.test(id)) return;
+      if (!frBlockedGet(id)) return;   // already processed (another tab)
+      if (m && m.ok) {
+        frMoveToFriends(id);
+        toast(frNameOf(id) + " is unblocked — you are friends again.");
+      } else {
+        frBlockedPut(frBlockedAll().filter(function (f) { return f.id !== id; }));
+        frDraw();
+        toast("Unblocked. The old friendship had expired; meet by chance to reconnect.");
+      }
     });
   }
 
@@ -457,6 +531,7 @@
     hideBanner();
     closeReactBar();
     cancelReply();
+    cancelEdit();
     if (next === "searching" || next === "connected") msgEls = {};
     if (next === "searching") { chatFriendId = ""; STATUS.connected = "Chatting with a stranger"; frDrop(); }
     statusEl.classList.toggle("is-searching", next === "searching");
@@ -569,7 +644,8 @@
   window.addEventListener("keydown", function (e) {
     if (e.key !== "Escape" || screens.chat.hidden || state === "searching" || state === "idle") return;
     if (!menu.hidden || document.querySelector("dialog[open]")) return;
-    if (replyBar && !replyBar.hidden) { cancelReply(); return; }  // Esc first closes the reply bar
+    if (editBar && !editBar.hidden) { cancelEdit(); return; }   // Esc first cancels an edit
+    if (replyBar && !replyBar.hidden) { cancelReply(); return; }  // then closes the reply bar
     e.preventDefault();
     nextPressed(true);
   }, true);
@@ -648,6 +724,18 @@
     e.preventDefault();
     var text = input.value.trim();
     if (state !== "connected" || !text || !socket) return;
+    // Saving an edit: swap the text on both screens instead of sending a new message.
+    if (editing) {
+      var et = editing;
+      if (textOf(et.el) !== text) {
+        socket.emit("messageEdit", { id: et.id, text: text });
+        setMsgText(et.el, text);
+        markEdited(et.el);
+      }
+      cancelEdit();
+      input.focus();
+      return;
+    }
     var payload = { text: text, id: newId() };
     if (replyTo) payload.reply = { id: replyTo.id, who: replyTo.who, text: shortText(replyTo.text, 120) };
     socket.emit("chatMessage", payload);
@@ -749,6 +837,26 @@
     return "Message";
   }
 
+  /* Change the text of an existing message, keeping its quote, reactions
+     and reply button intact (message editing). */
+  function setMsgText(el, text) {
+    var t = el.querySelector(".txt");
+    if (!t) return false;
+    t.textContent = text;
+    if (BN.test(text)) { el.classList.add("is-bn"); el.lang = "bn"; }
+    return true;
+  }
+  /* The small "Edited" marker under the text, same as Messenger. */
+  function markEdited(el) {
+    if (el.querySelector(".edited-mark")) return;
+    var t = el.querySelector(".txt");
+    if (!t) return;
+    var m = document.createElement("span");
+    m.className = "edited-mark";
+    m.textContent = "Edited";
+    t.parentNode.insertBefore(m, t.nextSibling);
+  }
+
   /* The small quote shown inside a reply. */
   function quoteEl(reply) {
     var q = document.createElement("span");
@@ -786,6 +894,34 @@
     if (replyBar) replyBar.hidden = true;
   }
   $("reply-x").addEventListener("click", function () { cancelReply(); input.focus(); });
+
+  /* ---- edit your own message: the amber bar above the composer ---- */
+  var editBar = $("edit-bar");
+  var editing = null;   // { id, el } while a message is being edited
+
+  function startEdit(el) {
+    if (!el || state !== "connected") return;
+    var id = el.getAttribute("data-id");
+    if (!id || !el.classList.contains("msg-me") || !el.querySelector(".txt")) return;
+    editing = { id: id, el: el };
+    closeReactBar();
+    cancelReply();
+    $("edit-text").textContent = shortText(textOf(el), 120);
+    editBar.hidden = false;
+    input.value = textOf(el);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+  function cancelEdit() {
+    if (!editing) return;
+    editing = null;
+    if (editBar) editBar.hidden = true;
+    clearInput();
+    sendBtn.disabled = state !== "connected" || !input.value.trim();
+    autoGrow();
+  }
+  $("edit-x").addEventListener("click", function () { cancelEdit(); input.focus(); });
 
   /* Swipe a message to the right on a phone. A short swipe does nothing; scrolling still works. */
   var swipe = null;
@@ -865,6 +1001,15 @@
     b.textContent = EMOJI[k];
     reactBar.appendChild(b);
   });
+  // Edit your own text message (Messenger-style), next to Reply.
+  var barEdit = document.createElement("button");
+  barEdit.type = "button";
+  barEdit.className = "bar-edit";
+  barEdit.setAttribute("role", "menuitem");
+  barEdit.setAttribute("aria-label", "Edit message");
+  barEdit.title = "Edit";
+  barEdit.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2.12 2.12 0 0 0-3-3L5 17v3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  reactBar.appendChild(barEdit);
   // Reply sits at the end of the same bar, so a click or tap on a message offers both.
   var barReply = document.createElement("button");
   barReply.type = "button";
@@ -882,6 +1027,8 @@
   function openReactBar(el, byKeyboard) {
     if (reactTarget === el) { closeReactBar(); if (byKeyboard) el.focus(); return; }
     reactTarget = el;
+    // Edit is offered only for your own TEXT messages in this chat.
+    barEdit.hidden = !(el.classList.contains("msg-me") && el.querySelector(".txt") && el.getAttribute("data-id"));
     var mine = el._react && el._react.me;
     reactBar.querySelectorAll("button").forEach(function (b) {
       b.classList.toggle("on", b.getAttribute("data-react") === mine);
@@ -922,6 +1069,13 @@
       var target = reactTarget;
       closeReactBar();
       startReply(target);
+      return;
+    }
+    if (e.target.closest(".bar-edit")) {
+      e.stopPropagation();
+      var target2 = reactTarget;
+      closeReactBar();
+      startEdit(target2);
       return;
     }
     var b = e.target.closest("button[data-react]");
@@ -1125,8 +1279,9 @@
     if (dlgBlock.returnValue !== "block") return;
     dlgBlock.returnValue = "";
     gen++;
-    // A block removes the friendship and stops any future matching.
-    if (chatFriendId) frRemoveLocal(chatFriendId);
+    // A block suspends the friendship (unblock from the friends sheet brings
+    // them back) and stops any future matching while it stands.
+    if (chatFriendId) frMoveToBlocked(chatFriendId);
     if (socket && socket.connected) socket.emit("block");
     btnBlock.disabled = true;
     toast("Chat ended. Finding someone new...");
@@ -1343,9 +1498,39 @@
     frPut(l);
     return f;
   }
-  /* People with friends keep their connection open on the home screen, so
-     friends see them online and invites can reach them. */
-  function frKeepSocket() { return frAll().length > 0; }
+
+  /* Friends I blocked: the friendship is suspended server-side, but the name
+     I gave them stays on this phone so an unblock brings them straight back. */
+  var FR_BLOCKED_KEY = "oc_blocked";
+  function frBlockedAll() {
+    var l = [];
+    try { l = JSON.parse(localStorage.getItem(FR_BLOCKED_KEY) || "[]"); } catch (e) { l = []; }
+    return Array.isArray(l) ? l.filter(function (f) { return f && /^[0-9a-f]{12}$/.test(String(f.id)); }) : [];
+  }
+  function frBlockedPut(l) { try { localStorage.setItem(FR_BLOCKED_KEY, JSON.stringify(l.slice(0, 20))); } catch (e) { /* private mode */ } }
+  function frBlockedGet(id) { return frBlockedAll().filter(function (f) { return f.id === id; })[0] || null; }
+  function frMoveToBlocked(id) {
+    var f = frGet(id);
+    if (!f) return;
+    var bl = frBlockedAll().filter(function (x) { return x.id !== id; });
+    bl.push({ id: f.id, n: f.n, at: f.at || Date.now() });
+    frBlockedPut(bl);
+    frRemoveLocal(id);   // also redraws
+  }
+  function frMoveToFriends(id) {
+    var f = frBlockedGet(id);
+    if (!f) return;
+    var l = frAll().filter(function (x) { return x.id !== id; });
+    l.push({ id: f.id, n: f.n, at: f.at || Date.now() });
+    frPut(l);
+    frBlockedPut(frBlockedAll().filter(function (x) { return x.id !== id; }));
+    frDraw();
+    if (socket && socket.connected) frSendList();   // show their status right away
+  }
+  /* People with friends — or blocked friends they may want back — keep
+     their connection open on the home screen, so friends see them online,
+     invites can reach them and an unblock works instantly. */
+  function frKeepSocket() { return frAll().length > 0 || frBlockedAll().length > 0; }
   function frSendList() {
     if (socket && socket.connected) socket.emit("fr:list", { ids: frAll().map(function (f) { return f.id; }) });
   }
@@ -1456,7 +1641,7 @@
   function frHome() {
     clearTimeout(frTimer);
     frDraw();
-    if (screens.home.hidden || !frAll().length) return;
+    if (screens.home.hidden || (!frAll().length && !frBlockedAll().length)) return;
     if (!document.hidden) {
       ensureSocket();
       if (socket && socket.connected) frSendList();
@@ -1468,11 +1653,12 @@
   /* Draw the friends button (badge) and the sheet rows. */
   function frDraw() {
     var l = frAll();
+    var bl = frBlockedAll();
     var btn = $("fr-open");
     if (!btn) return;
     var on = l.filter(function (f) { return frStatus[f.id] === "on"; }).length;
     var invite = !!(frIncoming && !frIncoming.accepted);
-    btn.hidden = !l.length;
+    btn.hidden = !l.length && !bl.length;
     btn.classList.toggle("has-invite", invite);
     var badge = $("fr-badge");
     badge.hidden = !on && !invite;
@@ -1480,7 +1666,7 @@
     btn.setAttribute("aria-label", "Your friends" + (on ? ", " + on + " online" : ""));
     $("friends-n").textContent = on ? on + " online" : l.length + (l.length === 1 ? " friend" : " friends");
     var dlg = $("dlg-friends");
-    if (!l.length && dlg.open) dlg.close();
+    if (!l.length && !bl.length && dlg.open) dlg.close();
     var ul = $("fr-list");
     ul.textContent = "";
     ul.hidden = !l.length;
@@ -1523,6 +1709,30 @@
       }
       ul.appendChild(li);
     });
+    // Blocked friends: the name stays, one button brings the friendship back.
+    var bT = $("fr-blocked-title"), bUl = $("fr-blocked");
+    if (bT && bUl) {
+      bT.hidden = bUl.hidden = !bl.length;
+      bUl.textContent = "";
+      bl.forEach(function (f) {
+        var li = document.createElement("li");
+        var nm = document.createElement("span");
+        nm.className = "nm";
+        nm.textContent = f.n;
+        li.appendChild(nm);
+        li.appendChild(frBtn2("Unblock", "g", function () {
+          ensureSocket();
+          if (!socket) { toast("Could not reach the chat service. Try again."); return; }
+          // A manually disconnected socket is resumed; socket.io buffers the
+          // emit below and sends it as soon as the connection is back.
+          if (!socket.connected) socket.connect();
+          socket.emit("fr:unblock", { id: f.id });
+          // The row moves back (or drops, if the friendship expired) when the
+          // server answers with fr:unblocked.
+        }, "Unblock " + f.n));
+        bUl.appendChild(li);
+      });
+    }
   }
   function frBtn2(text, cls, fn, label) {
     var b = document.createElement("button");

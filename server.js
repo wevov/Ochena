@@ -22,11 +22,19 @@
  *    12-hex device ids (no phone numbers, no profiles, no names shared).
  *    The name you give a friend stays on your phone only. Friends see each
  *    other's online status and can invite each other to chat again. A friend
- *    can be removed anytime; Report or Block ends the friendship instantly.
+ *    can be removed anytime; Report ends the friendship instantly and for
+ *    good. Block suspends it (no invites, no status, no matching) and lifts
+ *    with an unblock, which brings the friendship back on both terms.
  *    Friendships and blocks survive a server restart (data.json).
  *  - Server-side block list: a blocked stranger is never matched with you
  *    again. Reports store the last 50 messages of the chat for review
  *    (reports.log) - normal chats are never stored.
+ *  - Message editing (Messenger-style): an edited text is relayed to the
+ *    partner; both bubbles show the new text with an "edited" marker.
+ *  - Friends' conversation history: chats between FRIENDS are archived (a
+ *    stranger chat that turns into a friendship is archived the moment both
+ *    say yes) and shown above every new chat between the two. Stranger
+ *    chats are never stored. Edits update the archive.
  */
 
 const express = require('express');
@@ -80,8 +88,10 @@ let onlineUsers = 0;
 //   - Friends can see each other's online status (on / in a chat / off)
 //     and invite each other to a new chat. One invite at a time, with a
 //     30 s timeout and a rate limit.
-//   - Removing a friend, reporting or blocking them ends the friendship
-//     instantly on both sides. Blocking also stops future matching.
+//   - Removing a friend or reporting them ends the friendship instantly on
+//     both sides (Report is final). Blocking a friend SUSPENDS the friendship
+//     (the pair stays on record) and stops matching; the blocker can unblock
+//     later, which restores the friendship. Blocking a stranger is final.
 // ------------------------------------------------------------------
 const fs = require('fs');
 
@@ -98,8 +108,13 @@ const FR_PAIR_TTL = 90 * 24 * 3600 * 1000;  // a friendship unused for 90 days e
 // server's own detection (CDN country header or IP lookup), so nobody can fake
 // their way into the "Only Bangladesh" pool from the browser console.
 const ALLOW_CLIENT_GEO = process.env.ALLOW_CLIENT_GEO === '1';
-const DATA_FILE = path.join(__dirname, 'data.json');
-const REPORTS_FILE = path.join(__dirname, 'reports.log');
+// data.json / reports.log live in $DATA_DIR when the host provides one
+// (ZCode Sites, Render disks) so friendships, blocks and history survive
+// restarts; locally they sit next to server.js.
+const DATA_DIR = process.env.DATA_DIR || __dirname;
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) { /* unwritable: memory only */ }
+const DATA_FILE = path.join(DATA_DIR, 'data.json');
+const REPORTS_FILE = path.join(DATA_DIR, 'reports.log');
 
 const deviceSockets = new Map();   // deviceId -> Set<socket> (a phone can have several tabs)
 const pendingInvites = new Map();  // targetId -> { fromId, at } (one incoming invite per target)
@@ -109,20 +124,48 @@ const inviteTimes = new Map();     // fromId -> [timestamps] for rate limiting
 let friendPairs = new Map();
 /** Blocks: deviceId -> Set<deviceId I blocked>. */
 let blockLists = new Map();
+/** Friends' conversation history: Map<pairKey -> [{ f: fromDeviceId, x: text, t: at, e?: 1, i?: msgId }]>.
+ *  Only chats between FRIENDS are archived (a chat that turns two strangers
+ *  into friends is backfilled the moment both say yes). Stranger chats are
+ *  never stored. Capped at the last HIST_MAX messages per pair. */
+const HIST_MAX = 300;
+let histPairs = new Map();
+function histOf(a, b) {
+  const k = pairKey(a, b);
+  let arr = histPairs.get(k);
+  if (!arr) { arr = []; histPairs.set(k, arr); }
+  return arr;
+}
+function histAdd(a, b, entry) {
+  const arr = histOf(a, b);
+  arr.push(entry);
+  if (arr.length > HIST_MAX) arr.splice(0, arr.length - HIST_MAX);
+  saveData();
+}
 
 function validDeviceId(id) {
   return /^[0-9a-f]{12}$/.test(String(id || '').toLowerCase());
 }
+/** Client message ids ("m12-abc34"): relayed verbatim, never trusted beyond shape. */
+function validMsgId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(id);
+}
 function pairKey(a, b) { return [a, b].sort().join('|'); }
 function areFriends(a, b) {
-  return !!(a && b && friendPairs.has(pairKey(a, b)));
+  if (!a || !b) return false;
+  // A block suspends the friendship: the pair stays on record (so an unblock
+  // can bring it back), but it is not usable — no invites, no status, no offers.
+  if (isBlocked(a, b) || isBlocked(b, a)) return false;
+  return friendPairs.has(pairKey(a, b));
 }
 function addFriendship(a, b) {
   friendPairs.set(pairKey(a, b), Date.now());
   saveData();
 }
 function removeFriendship(a, b) {
-  const had = friendPairs.delete(pairKey(a, b));
+  const key = pairKey(a, b);
+  histPairs.delete(key);   // their conversation history ends with the friendship
+  const had = friendPairs.delete(key);
   if (had) saveData();
   return had;
 }
@@ -156,7 +199,15 @@ function loadData() {
         if (s.size) blockLists.set(k, s);
       }
     }
-    console.log(`Loaded ${friendPairs.size} friendships, ${blockLists.size} block lists from data.json`);
+    if (raw.hist && typeof raw.hist === 'object') {
+      for (const [k, arr] of Object.entries(raw.hist)) {
+        if (!Array.isArray(arr)) continue;
+        const clean = arr.filter(e => e && validDeviceId(e.f) && typeof e.x === 'string').slice(-HIST_MAX)
+          .map(e => ({ f: e.f, x: String(e.x).slice(0, 500), t: Number(e.t) || 0, e: e.e ? 1 : 0, i: validMsgId(e.i) ? e.i : undefined }));
+        if (clean.length) histPairs.set(k, clean);
+      }
+    }
+    console.log(`Loaded ${friendPairs.size} friendships, ${blockLists.size} block lists, ${histPairs.size} friend histories from data.json`);
   } catch (e) {
     /* first boot: no data yet */
   }
@@ -167,9 +218,11 @@ function saveData() {
   saveTimer = setTimeout(() => {
     const data = {
       friends: Array.from(friendPairs.entries()).map(([k, at]) => [...k.split('|'), at]),
-      blocks: {}
+      blocks: {},
+      hist: {}
     };
     for (const [k, s] of blockLists.entries()) data.blocks[k] = Array.from(s);
+    for (const [k, arr] of histPairs.entries()) if (arr.length) data.hist[k] = arr;
     try { fs.writeFileSync(DATA_FILE, JSON.stringify(data)); } catch (e) { console.warn('data.json write failed:', e.message); }
   }, 150);
 }
@@ -180,7 +233,7 @@ setInterval(() => {
   const now = Date.now();
   let changed = false;
   for (const [k, at] of friendPairs.entries()) {
-    if (now - at > FR_PAIR_TTL) { friendPairs.delete(k); changed = true; }
+    if (now - at > FR_PAIR_TTL) { friendPairs.delete(k); histPairs.delete(k); changed = true; }
   }
   if (changed) saveData();
 }, 3600 * 1000).unref();
@@ -296,6 +349,15 @@ function friendYes(socket) {
   if (p.frYes) {
     // Both said yes: create the friendship, tell both sides who their friend is.
     addFriendship(socket.deviceId, p.deviceId);
+    // This chat just turned two strangers into friends: archive it ("those who
+    // become friends") so their history starts from the chat that made them.
+    const arr = histOf(socket.deviceId, p.deviceId);
+    (socket.chatLog || []).slice(-HIST_MAX).forEach(e => {
+      if (!e || typeof e.x !== 'string') return;
+      arr.push({ f: e.m ? socket.deviceId : p.deviceId, x: e.x, t: Date.now(), e: e.e ? 1 : 0, i: validMsgId(e.i) ? e.i : undefined });
+    });
+    if (arr.length > HIST_MAX) arr.splice(0, arr.length - HIST_MAX);
+    saveData();
     socket.emit('fr:done', { id: p.deviceId });
     p.emit('fr:done', { id: socket.deviceId });
     console.log(`Friendship created: ${socket.deviceId} <-> ${p.deviceId}`);
@@ -845,10 +907,43 @@ io.on('connection', socket => {
     if (socket.deviceId && p.deviceId) {
       blockedSet(socket.deviceId).add(p.deviceId);
       saveData();
+      // Block a FRIEND: suspend the friendship instead of deleting it. The
+      // blocked side is told it is over (they cannot tell a block from a
+      // remove); the blocker's own tabs are told to move the name to their
+      // Blocked list, so an unblock can bring the friendship back later.
+      if (friendPairs.has(pairKey(socket.deviceId, p.deviceId))) {
+        notifyFriendGone(socket.deviceId, p.deviceId);
+        socketsOf(socket.deviceId).forEach(s => s.emit('fr:blocked', { id: p.deviceId }));
+      }
     }
     console.log(`Block from ${socket.id} against ${p.id}`);
-    endFriendship(socket.deviceId, p.deviceId);
     endPartnership(socket);
+  });
+
+  // ---------- friends: unblock (brings a suspended friendship back) ----------
+  socket.on('fr:unblock', data => {
+    const me = socket.deviceId;
+    const id = String((data && data.id) || '').toLowerCase();
+    if (!me || !validDeviceId(id)) return;
+    const set = blockLists.get(me);
+    const had = !!(set && set.delete(id));
+    if (set && !set.size) blockLists.delete(me);
+    let ok = false;
+    if (had) {
+      // The friendship this block suspended comes back to life (unless it
+      // expired in the meantime): fresh timestamp = a fresh 90-day window.
+      if (friendPairs.has(pairKey(me, id))) {
+        friendPairs.set(pairKey(me, id), Date.now());
+        ok = true;
+      }
+      saveData();
+      console.log(`Unblock: ${me} -> ${id} (friendship ${ok ? 'restored' : 'expired'})`);
+    } else {
+      console.log(`Unblock ignored: ${me} never blocked ${id}`);
+    }
+    // Ack to all my tabs: ok = the friendship is active again. ok=false means
+    // "not blocked (stale entry) or the friendship expired" — drop the entry.
+    socketsOf(me).forEach(s => s.emit('fr:unblocked', { id, ok }));
   });
 
   socket.on('setInterests', data => {
@@ -957,26 +1052,34 @@ io.on('connection', socket => {
 
   socket.on('chatMessage', data => {
     if (socket.partner) {
+      const p = socket.partner;
       // Friend-offer counting and the report log (text messages only).
       if (data && typeof data.text === 'string' && data.text.trim()) {
         socket.chatMsgs = (socket.chatMsgs || 0) + 1;
         socket.chatLog = socket.chatLog || [];
-        socket.chatLog.push({ m: 1, x: String(data.text).slice(0, 500) });
+        socket.chatLog.push({ m: 1, x: String(data.text).slice(0, 500), i: validMsgId(data.id) ? data.id : undefined });
         if (socket.chatLog.length > 50) socket.chatLog = socket.chatLog.slice(-50);
-        const p = socket.partner;
         p.chatLog = p.chatLog || [];
-        p.chatLog.push({ m: 0, x: String(data.text).slice(0, 500) });
+        p.chatLog.push({ m: 0, x: String(data.text).slice(0, 500), i: validMsgId(data.id) ? data.id : undefined });
         if (p.chatLog.length > 50) p.chatLog = p.chatLog.slice(-50);
         maybeFriendOffer(socket);
       } else if (data && data.file && data.file.name) {
         const note = '[file] ' + String(data.file.name).slice(0, 80);
         socket.chatLog = socket.chatLog || [];
         socket.chatLog.push({ m: 1, x: note });
-        const p = socket.partner;
         p.chatLog = p.chatLog || [];
         p.chatLog.push({ m: 0, x: note });
       }
-      socket.partner.emit('chatMessage', data);
+      // Friends' conversation history: archive every message of a FRIEND chat
+      // (stranger chats are never stored). Files are archived as a name note.
+      if (socket.deviceId && p.deviceId && areFriends(socket.deviceId, p.deviceId)) {
+        if (data && typeof data.text === 'string' && data.text.trim()) {
+          histAdd(socket.deviceId, p.deviceId, { f: socket.deviceId, x: String(data.text).slice(0, 500), t: Date.now(), i: validMsgId(data.id) ? data.id : undefined });
+        } else if (data && data.file && data.file.name) {
+          histAdd(socket.deviceId, p.deviceId, { f: socket.deviceId, x: '[file] ' + String(data.file.name).slice(0, 80), t: Date.now() });
+        }
+      }
+      p.emit('chatMessage', data);
     }
   });
 
@@ -994,6 +1097,37 @@ io.on('connection', socket => {
     if (socket.partner) {
       socket.partner.emit('messageReaction', data);
     }
+  });
+
+  // Edit a message you already sent (Messenger-style): the new text is relayed
+  // so both bubbles show it with an "edited" marker. Only text messages.
+  socket.on('messageEdit', data => {
+    const p = socket.partner;
+    if (!p || !data || !validMsgId(data.id) || typeof data.text !== 'string' || !data.text.trim()) return;
+    const text = String(data.text).slice(0, 500);
+    // Update the report log on both sides...
+    [socket, p].forEach(s => {
+      if (!s.chatLog) return;
+      s.chatLog.forEach(e => { if (e && e.i === data.id) { e.x = text; e.e = 1; } });
+    });
+    // ...and the friends' history archive for this pair.
+    if (socket.deviceId && p.deviceId && areFriends(socket.deviceId, p.deviceId)) {
+      const arr = histPairs.get(pairKey(socket.deviceId, p.deviceId)) || [];
+      arr.forEach(e => { if (e && e.i === data.id) { e.x = text; e.e = 1; } });
+      saveData();
+    }
+    p.emit('messageEdit', { id: data.id, text: text });
+    console.log(`Edit from ${socket.id}: ${data.id}`);
+  });
+
+  // Friends' conversation history: sent when a friend chat starts, so both can
+  // scroll back through everything they said to each other before.
+  socket.on('fr:history', data => {
+    const me = socket.deviceId;
+    const id = String((data && data.id) || '').toLowerCase();
+    if (!me || !validDeviceId(id) || !areFriends(me, id)) return;
+    const arr = (histPairs.get(pairKey(me, id)) || []).slice(-HIST_MAX);
+    socket.emit('fr:history', { id, msgs: arr.map(e => ({ me: e.f === me, x: e.x, t: e.t, e: e.e ? 1 : 0 })) });
   });
 
   socket.on('typing', data => {

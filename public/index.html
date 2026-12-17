@@ -27,7 +27,7 @@
   <link rel="icon" href="favicon.ico" sizes="32x32">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
-  <link rel="stylesheet" href="assets/css/style71de.css?v=37">
+  <link rel="stylesheet" href="assets/css/style71de.css?v=39">
 </head>
 <body>
 
@@ -188,6 +188,10 @@
       <div class="rb-txt"><b id="reply-who"></b><span id="reply-text"></span></div>
       <button type="button" id="reply-x" aria-label="Cancel reply" title="Cancel reply (Esc)">&times;</button>
     </div>
+    <div class="edit-bar" id="edit-bar" hidden>
+      <div class="rb-txt"><b id="edit-who">Editing message</b><span id="edit-text"></span></div>
+      <button type="button" id="edit-x" aria-label="Cancel edit" title="Cancel edit (Esc)">&times;</button>
+    </div>
     <form class="composer card" id="composer" autocomplete="off">
       <button type="button" class="next-btn" id="btn-next" disabled aria-label="Next stranger" title="Next stranger (Esc twice)">Next</button>
       <textarea id="msg-input" rows="1" maxlength="500" placeholder="Type a message" aria-label="Message" autocapitalize="sentences" enterkeyhint="send" disabled></textarea>
@@ -218,11 +222,14 @@
     </form>
   </dialog>
 
-  <!-- Friends sheet: who is online, rename, remove, invite to chat -->
+  <!-- Friends sheet: who is online, rename, remove, invite to chat,
+       plus the blocked friends you can bring back with one tap -->
   <dialog id="dlg-friends" class="fr-sheet" aria-labelledby="friends-title">
     <div class="grab" aria-hidden="true"></div>
     <h2 id="friends-title">Your friends <span id="friends-n"></span></h2>
     <ul class="fr-list" id="fr-list"></ul>
+    <h3 class="fr-blocked-title" id="fr-blocked-title" hidden>Blocked</h3>
+    <ul class="fr-list fr-blocked" id="fr-blocked" hidden></ul>
     <p class="fr-hint">Strangers you both chose to keep. The names you give them stay on this phone.</p>
     <button type="button" class="btn btn-ghost fr-close" data-close>Close</button>
   </dialog>
@@ -231,7 +238,7 @@
   <dialog id="dlg-block" class="dlg" aria-labelledby="block-title">
     <form method="dialog">
       <h3 id="block-title">Block this stranger?</h3>
-      <p>The chat will end and you will not be matched with them again.</p>
+      <p>The chat ends and you will not be matched with them again. A blocked friend can be unblocked later from your friends list.</p>
       <div class="dlg-buttons">
         <button type="button" class="btn btn-ghost" data-close>Cancel</button>
         <button type="submit" class="btn btn-danger" value="block">Block</button>
@@ -257,7 +264,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="assets/js/chat.js?v=7"></script>
+  <script src="assets/js/chat.js?v=8"></script>
 </body>
 
 </html>

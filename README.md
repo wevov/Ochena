@@ -11,9 +11,11 @@ Talk to one random stranger. Ochena is an anonymous, one-on-one text chat that p
 - **Anonymous 1-on-1 chat** with a random stranger, in English or Bangla (Bengali font included).
 - **Matchmaking scope** — on the rules screen, choose **🌍 Worldwide** (meet anyone) or **🇧🇩 Only Bangladesh** (meet only people whose connection is in Bangladesh). The choice is remembered in the browser, and both sides' choices are enforced: someone who chose "Only Bangladesh" is never matched with a person outside Bangladesh, even if that person chose Worldwide.
 - **Stranger's country flag** — when two people from different countries are matched, each sees a small flag and country pill in the chat header (for example "From Bangladesh"), plus a flag on the first system line. People in the same country see no flag. A VPN shows the VPN's country.
-- **Friends ("Not strangers anymore?")** — after 10 text messages from **each** side, both people get a small card asking *Not strangers anymore?* If **both** tap yes, each can give the other a name. The name (and the friend list) stays on that phone only — no phone number, no profile, no name is ever shared. Friends see each other's online status (on / in a chat / offline) and can invite each other to a new chat with one tap (30 s to answer, one invite at a time, max 3 invites per 2 minutes). You can remove a friend at any time, a friendship neither side uses for 90 days quietly expires, and **Report** or **Block** in a chat with a friend ends the friendship instantly — a blocked stranger is never matched with you again.
+- **Friends ("Not strangers anymore?")** — after 10 text messages from **each** side, both people get a small card asking *Not strangers anymore?* If **both** tap yes, each can give the other a name. The name (and the friend list) stays on that phone only — no phone number, no profile, no name is ever shared. Friends see each other's online status (on / in a chat / offline) and can invite each other to a new chat with one tap (30 s to answer, one invite at a time, max 3 invites per 2 minutes). You can remove a friend at any time, and a friendship neither side uses for 90 days quietly expires. **Report** ends a friendship instantly and for good. **Block** ends the chat, moves the friend to a **Blocked** section of the friends sheet (their name stays on your phone) and stops matching — and one tap on **Unblock** brings the friendship straight back, name and all. Blocking someone who was never a friend cannot be undone.
 - **Emoji reactions**, Messenger-style: tap any message to open the reaction bar (laugh, heart, wow, sad, angry, like), tap the same emoji again to remove it. Both strangers see the badge under the message.
+- **Edit a sent message**, Messenger-style: tap your own text message and pick the pencil — the message drops into the composer, you fix it and send. Both sides see the new text with a small *Edited* mark; quotes, reactions and the friends-history entry all stay in sync. Partner messages cannot be edited, and Esc cancels.
 - **Reply to a message**: the quoted message appears inside your bubble, and clicking a quote jumps back to the original. Swipe a message to the right on a phone to reply.
+- **Friends' conversation history**: chats between friends are kept — a chat that turns two strangers into friends is archived the moment both say yes, and every later chat between them starts with the earlier conversation dimmed above it ("Earlier messages with …"). **Stranger chats are never stored anywhere.** Removing or reporting a friend deletes the history; blocking suspends it (an unblock resumes it). Last 300 messages per pair, on disk in `data.json`.
 - **Typing indicator** and **read receipts** (Sent / Seen).
 - **File sharing**: images, video, PDF and any file up to 80 MB, rendered inline with a fullscreen viewer.
 - **Next stranger** with one tap (tap twice to confirm), **report** and **block**.
@@ -26,6 +28,8 @@ Talk to one random stranger. Ochena is an anonymous, one-on-one text chat that p
 ![Choose who you meet](screenshots/gate-scope-bd.png) ![A stranger from another country](screenshots/chat-country-pill.png)
 
 ![Friends on the home screen](screenshots/friends-list.png) ![Chatting with a friend](screenshots/friend-chat.png)
+
+![A blocked friend](screenshots/friends-blocked.png) ![Friends again after Unblock](screenshots/friends-unblocked.png)
 
 ## Tech stack
 
@@ -46,13 +50,14 @@ npm start
 
 Then open <http://localhost:3000>. To test the chat, open a second browser window (or an incognito window) at the same address — the two visitors are matched with each other.
 
-> The server needs no database. Pairs, messages and files live only in memory for as long as the chat lasts. The only files on disk are `data.json` (friend pairs and block pairs — random device ids only, never names or messages) and `reports.log` (created only when someone reports a chat). Delete both and nothing else is lost.
+> The server needs no database. Pairs, messages and files live only in memory for as long as the chat lasts. The only files on disk are `data.json` (friend pairs, block pairs and the **friends'** conversation history — random device ids, message text and timestamps only, never names; stranger chats are never stored) and `reports.log` (created only when someone reports a chat). Delete both and nothing else is lost. On hosts that provide a `DATA_DIR` (ZCode Sites, Render disks), both files are written there so they survive restarts.
 
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `3000` | Port the HTTP + Socket.IO server listens on |
+| `DATA_DIR` | app folder | Where `data.json` and `reports.log` are written (friendships, blocks, friends' history). Set it on hosts that give your app a writable data volume |
 | `ALLOW_CLIENT_GEO` | off | Test only. Set to `1` to let a socket client declare its own country (`setInterests` with a `location`) — used by the local test bots to simulate people in Bangladesh, Hong Kong, etc. Leave it off in production: with it off, a client-supplied location is ignored and every visitor's country comes from the server's own detection |
 
 Optional matchmaking signals (sent by the client): interests (comma-separated keywords), identity and "looking for" filters — used to prefer similar strangers, with random fallback.
@@ -65,7 +70,7 @@ The country of every visitor is detected **server-side**: a CDN country header (
 ochena/
 ├── server.js                 # Express + Socket.IO: matchmaking, relay, friends, file pass-through
 ├── package.json
-├── data.json                 # created at runtime: friend pairs + block pairs (random ids only)
+├── data.json                 # created at runtime: friend pairs, block pairs and friends' history (random ids only; stranger chats are never stored)
 ├── reports.log               # created at runtime: reported chats (last 50 messages)
 ├── public/
 │   ├── index.html             # Home, 18+ gate and the chat screen
@@ -87,6 +92,7 @@ ochena/
 | `partner` / `searching` / `clearChat` | server → client | match found / still looking / wipe the old conversation. `partner` carries `{ country, countryCode, you: { country, countryCode }, interests }` — the stranger's country plus your own, so the header flag pill appears only when the two differ |
 | `chatMessage` | both ways | `{ id, text, reply?: { id, who, text } }` or `{ id, file: { name, type, size, data } }` |
 | `messageReaction` | both ways | `{ id, emoji }` — emoji name or `""` to remove |
+| `messageEdit` | both ways | `{ id, text }` — edit a text message you already sent; both copies show the new text with an "edited" mark, quotes and history included |
 | `typing` / `message-seen` | both ways | typing indicator / read receipt |
 | `onlineCount` | server → client | live user count |
 | `partner-left` | server → client | the stranger disconnected |
@@ -100,7 +106,11 @@ ochena/
 | `fr:invite` / `fr:accept` / `fr:decline-invite` / `fr:cancel-invite` | client → server | invite a friend to chat / accept / decline / cancel (30 s window, rate limited) |
 | `fr:incoming` / `fr:decline` / `fr:invite-cancelled` | server → client | a friend invites you — your invite was answered (`why`: off / busy / later / slow / timeout / gone) — the invite went away |
 | `fr:remove` | client → server | remove a friend (the other side is told `fr:gone` at once) |
-| `report` / `block` | client → server | `{ reason }` — report the current partner (chat ends, friendship ends, the last 50 messages go to `reports.log`) / block them (also ends matching forever) |
+| `fr:blocked` | server → client | you blocked this friend in a chat: their entry moves to the Blocked section of the friends sheet (name kept on your phone) |
+| `fr:unblock` | client → server | `{ id }` — lift your block of a friend; the suspended friendship comes back to life (unless it expired) |
+| `fr:unblocked` | server → client | `{ id, ok }` — the unblock answer: `ok: true` = friends again (the entry returns to the friends list), `ok: false` = the friendship expired while blocked (the entry is dropped) |
+| `fr:history` | both ways | client sends `{ id }` when a friend chat starts; server answers `{ id, msgs: [{ me, x, t, e }] }` — the friends' archived conversation, `me` telling whose message it was, `e` = edited. Stranger chats have no history |
+| `report` / `block` | client → server | `{ reason }` — report the current partner (chat ends, friendship ends for good, the last 50 messages go to `reports.log`) / block them (chat ends, matching stops; a blocked friend is only suspended and can be unblocked) |
 
 ## Deploy
 
