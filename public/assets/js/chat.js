@@ -1,7 +1,11 @@
 /* Ochena — simplest text chat, powered by the Socket.IO backend.
    Same UI/UX as the original site (home → 18+ gate → chat), but the engine is
    Socket.IO: matchmaking, text messages, typing indicator, read receipts,
-   sounds, and file attachments (images, video, PDF, any file up to 80 MB). */
+   sounds, and file attachments (images, video, PDF, any file up to 80 MB).
+   Friends ("Not strangers anymore?"): after 10 messages from each side both
+   get the offer; both must say yes. The name you give a friend stays on this
+   phone. Friends see each other's online status and can invite each other.
+   Removing a friend, or Report / Block, ends the friendship instantly. */
 (function () {
   "use strict";
 
@@ -42,6 +46,10 @@
 
   function wireSocket(s) {
     s.on("connect", function () {
+      // Register this phone's random device id (friends, online status,
+      // blocks). Sent on every (re)connect; nothing else identifies you.
+      s.emit("device", { id: deviceId() });
+      if (frAll().length) frSendList();
       if (state === "searching") {
         banner("back");
         s.emit("newMatch", matchPayload());
@@ -73,10 +81,20 @@
     });
 
     s.on("partner", function (d) {
-      if (screens.chat.hidden) return;
+      // A chat with a friend can start from the home screen (an invite was
+      // answered): switch to the chat screen and wait for the partner event.
+      if (screens.chat.hidden) {
+        if (!(d && d.friend && frGet(d.friend))) return;
+        gen++;
+        if (document.getElementById("dlg-friends").open) document.getElementById("dlg-friends").close();
+        show("chat");
+        setState("searching");
+      }
+      chatFriendId = d && d.friend && frGet(d.friend) ? d.friend : "";
+      STATUS.connected = chatFriendId ? "Chatting with " + frNameOf(chatFriendId) : "Chatting with a stranger";
       banner("connected");
       setState("connected");
-      showPeer(d && d.countryCode, d && d.you && d.you.countryCode, true);
+      showPeer(d && d.countryCode, d && d.you && d.you.countryCode, !chatFriendId);
       sound("match");
     });
 
@@ -122,6 +140,87 @@
     s.on("partner-left", function () {
       if (state !== "connected") return;
       setState("left");
+    });
+
+    /* ---- friends: events from the server ---- */
+    // The offer: both sides see it at the same time, once per chat.
+    s.on("fr:offer", function () {
+      if (state !== "connected") return;
+      frShow(frCard("👋 Not strangers anymore?", [
+        frBtn("Stay in touch", false, function () { s.emit("fr:add"); }),
+        frBtn("No thanks", true, function () { s.emit("fr:no"); frDrop(); })
+      ]));
+    });
+    // I said yes first: wait for their answer.
+    s.on("fr:sent", function () {
+      frShow(frCard("⏳ Request sent", [frSub("Waiting for an answer")]));
+    });
+    // They said yes first.
+    s.on("fr:req", function () {
+      if (state !== "connected") return;
+      frShow(frCard("👋 Stranger wants to stay in touch", [
+        frBtn("Yes", false, function () { s.emit("fr:yes"); }),
+        frBtn("Not now", true, function () { s.emit("fr:no"); frDrop(); })
+      ]));
+    });
+    // Both said yes: save the friend and let this phone name them.
+    s.on("fr:done", function (m) {
+      var id = String(m && m.id || "");
+      if (!/^[0-9a-f]{12}$/.test(id)) return;
+      frAdd(id);
+      frDoneCard(id);
+      sound("match");
+      frDraw();
+    });
+    // The other side said no (or the chat ended): the card just goes away.
+    s.on("fr:off", function () { frDrop(); });
+    // Friends online status + friendships that no longer exist.
+    s.on("fr:status", function (m) {
+      if (!m) return;
+      (m.gone || []).forEach(function (g) {
+        if (frGet(g)) { frRemoveLocal(g); toast("This friend is no longer on your list."); }
+      });
+      (m.l || []).forEach(function (x) { if (x && x.id) frStatus[x.id] = x.st; });
+      frDraw();
+    });
+    // A friend invites me to chat.
+    s.on("fr:incoming", function (m) {
+      var id = String(m && m.id || "");
+      if (!frGet(id) || state === "connected") return;
+      frInvited(id);
+    });
+    // My invite was answered (or could not be delivered).
+    s.on("fr:decline", function (m) {
+      var id = String(m && m.id || "");
+      frStopInvite();
+      var n = frNameOf(id);
+      if (m && m.why === "gone") {
+        if (frGet(id)) { frRemoveLocal(id); toast("This friend is no longer on your list."); }
+      } else {
+        toast(m && m.why === "slow" ? "Too many invites. Try again in a few minutes."
+          : m && m.why === "later" ? n + " cannot chat right now."
+          : m && m.why === "busy" ? n + " is in a chat right now."
+          : m && m.why === "timeout" ? "No answer from " + n + "."
+          : n + " is not online now.");
+      }
+      frDraw();
+    });
+    // The invite I received (or sent) was cancelled or expired.
+    s.on("fr:invite-cancelled", function (m) {
+      var id = String(m && m.id || "");
+      if (frIncoming && frIncoming.id === id) {
+        var wasWaiting = frIncoming.accepted;
+        frEndIncoming();
+        // I said yes but the friend was gone by then.
+        if (wasWaiting && state === "searching") setState("ended", { note: frNameOf(id) + " is not available any more." });
+      }
+      if (frInviting && frInviting.id === id) frStopInvite();
+      frDraw();
+    });
+    // The other side removed me (or reported / blocked me).
+    s.on("fr:gone", function (m) {
+      var id = String(m && m.id || "");
+      if (frGet(id)) { frRemoveLocal(id); toast("This friend is no longer on your list."); }
     });
   }
 
@@ -359,6 +458,7 @@
     closeReactBar();
     cancelReply();
     if (next === "searching" || next === "connected") msgEls = {};
+    if (next === "searching") { chatFriendId = ""; STATUS.connected = "Chatting with a stranger"; frDrop(); }
     statusEl.classList.toggle("is-searching", next === "searching");
     refreshStatus();
 
@@ -367,14 +467,17 @@
       showSearching();
     } else if (next === "connected") {
       messagesEl.textContent = "";
-      addMessage("system", "You are now chatting with a stranger. Say hi!");
+      addMessage("system", chatFriendId
+        ? "You are chatting with your friend " + frNameOf(chatFriendId) + "."
+        : "You are now chatting with a stranger. Say hi!");
     } else if (next === "left") {
-      addMessage("system", "Stranger left the chat.", true);
+      addMessage("system", chatFriendId ? frNameOf(chatFriendId) + " left the chat." : "Stranger left the chat.", true);
       addEndCard();
     } else if (next === "ended") {
       addMessage("system", opts.note || "You ended the chat.");
       addEndCard();
     }
+    if (next === "left" || next === "ended") { chatFriendId = ""; frDrop(); }
 
     var live = next === "connected";
     input.disabled = !live;
@@ -410,16 +513,28 @@
 
   function endChat(note) {
     gen++;
-    if (socket && socket.connected) socket.disconnect();  // the partner gets "partner-left"
+    if (socket) {
+      if (socket.connected) {
+        // Tell the server to leave the chat and the queue. People who have
+        // friends keep the connection open (so friends see them online);
+        // everyone else closes it, as before.
+        socket.emit("endChat");
+      }
+      if (!frKeepSocket()) socket.disconnect();
+    }
     setState("ended", { note: note });
   }
 
   function goHome() {
     gen++;
-    if (socket) socket.disconnect();
+    if (socket) {
+      if (socket.connected) socket.emit("endChat");
+      if (!frKeepSocket()) socket.disconnect();
+    }
     state = "idle";
     show("home");
     pollOnline();
+    frHome();
   }
 
   /* ================= Next: tap twice (or Esc twice) ================= */
@@ -998,6 +1113,9 @@
     dlgReport.returnValue = "";
     if (["spam", "harassment", "underage"].indexOf(reason) < 0) return;
     gen++;
+    // A report also removes any friendship with this person (both sides).
+    if (chatFriendId) frRemoveLocal(chatFriendId);
+    if (socket && socket.connected) socket.emit("report", { reason: reason });
     btnReport.disabled = true;
     toast("Report noted. Finding someone new...");
     findStranger();
@@ -1007,6 +1125,9 @@
     if (dlgBlock.returnValue !== "block") return;
     dlgBlock.returnValue = "";
     gen++;
+    // A block removes the friendship and stops any future matching.
+    if (chatFriendId) frRemoveLocal(chatFriendId);
+    if (socket && socket.connected) socket.emit("block");
     btnBlock.disabled = true;
     toast("Chat ended. Finding someone new...");
     findStranger();
@@ -1144,6 +1265,8 @@
     if (kind === "message") {
       awayCount += n || 1;
       document.title = "(" + awayCount + ") New message \u00b7 Ochena";
+    } else if (kind === "invite") {
+      document.title = "\u2793 Chat invite \u00b7 Ochena";
     }
   }
   function backHere() {
@@ -1154,6 +1277,277 @@
   window.addEventListener("focus", backHere);
   document.addEventListener("visibilitychange", backHere);
 
+  /* ================= friends ("Not strangers anymore?") =================
+     After a good chat both people can choose to keep in touch. Nothing is
+     shared except a random device id: no phone number, no profile, no name
+     ever leaves this phone. Your own id and the names you give friends live
+     in localStorage only ("oc_device", "oc_friends"). */
+  var FR_KEY = "oc_friends";
+  var DEV_KEY = "oc_device";
+  var chatFriendId = "";   // friend id when the open chat is with a friend
+  var frCardEl = null;     // the friend card in the open chat (one at a time)
+  var frTimer = 0;         // home list refresh
+  var frStatus = {};       // id -> on | busy | off
+  var frInviting = null;   // { id, timer } while my invite waits for an answer
+  var frIncoming = null;   // { id, timer, el, accepted } an invite to me
+  var frEditing = "";      // id of the row being renamed in the sheet
+
+  function randomId() {
+    var s = "";
+    try {
+      var a = new Uint8Array(6);
+      window.crypto.getRandomValues(a);
+      for (var i = 0; i < a.length; i++) s += ("0" + a[i].toString(16)).slice(-2);
+    } catch (e) { /* very old browser */ }
+    while (s.length < 12) s += "0123456789abcdef".charAt(Math.floor(Math.random() * 16));
+    return s.slice(0, 12);
+  }
+
+  /* This phone's random id: the only thing the server ever knows about you. */
+  function deviceId() {
+    var id = "";
+    try { id = (localStorage.getItem(DEV_KEY) || "").toLowerCase(); } catch (e) { /* ignore */ }
+    if (!/^[0-9a-f]{12}$/.test(id)) {
+      id = randomId();
+      try { localStorage.setItem(DEV_KEY, id); } catch (e) { /* private mode */ }
+    }
+    return id;
+  }
+
+  function frAll() {
+    var l = [];
+    try { l = JSON.parse(localStorage.getItem(FR_KEY) || "[]"); } catch (e) { l = []; }
+    return Array.isArray(l) ? l.filter(function (f) { return f && /^[0-9a-f]{12}$/.test(String(f.id)); }) : [];
+  }
+  function frPut(l) { try { localStorage.setItem(FR_KEY, JSON.stringify(l.slice(0, 20))); } catch (e) { /* private mode */ } }
+  function frGet(id) { return frAll().filter(function (f) { return f.id === id; })[0] || null; }
+  function frNameOf(id) { var f = frGet(id); return f ? f.n : "Your friend"; }
+  function frClean(n) { return String(n || "").replace(/[\u0000-\u001f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 20); }
+  function frRename(id, n) {
+    n = frClean(n);
+    if (!n) return;
+    frPut(frAll().map(function (f) { if (f.id === id) f.n = n; return f; }));
+    if (id === chatFriendId) { STATUS.connected = "Chatting with " + n; if (state === "connected") statusEl.textContent = STATUS.connected; }
+    frDraw();
+  }
+  function frRemoveLocal(id) {
+    frPut(frAll().filter(function (f) { return f.id !== id; }));
+    delete frStatus[id];
+    frDraw();
+  }
+  function frAdd(id) {
+    if (frGet(id)) return frGet(id);
+    var l = frAll();
+    var f = { id: id, n: "Friend " + (l.length + 1), at: Date.now() };
+    l.push(f);
+    frPut(l);
+    return f;
+  }
+  /* People with friends keep their connection open on the home screen, so
+     friends see them online and invites can reach them. */
+  function frKeepSocket() { return frAll().length > 0; }
+  function frSendList() {
+    if (socket && socket.connected) socket.emit("fr:list", { ids: frAll().map(function (f) { return f.id; }) });
+  }
+
+  /* One small card, always the same size: a title line and one row. */
+  function frCard(title, row) {
+    var el = document.createElement("div");
+    el.className = "fr-card";
+    var b = document.createElement("b");
+    b.textContent = title;
+    el.appendChild(b);
+    var r = document.createElement("div");
+    r.className = "r2";
+    row.forEach(function (x) { r.appendChild(x); });
+    el.appendChild(r);
+    return el;
+  }
+  function frBtn(text, ghost, fn) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    if (ghost) b.className = "g";
+    b.addEventListener("click", fn);
+    return b;
+  }
+  function frSub(text) { var s = document.createElement("span"); s.className = "sub"; s.textContent = text; return s; }
+  function frNameRow(id, after) {
+    var inp = document.createElement("input");
+    inp.type = "text"; inp.maxLength = 20; inp.value = frNameOf(id); inp.setAttribute("aria-label", "Friend's name");
+    inp.autocomplete = "off";
+    var save = frBtn("Save", false, function () { frRename(id, inp.value); after(); });
+    inp.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); save.click(); } });
+    return [inp, save];
+  }
+  // Put the card into the open chat: replaces the earlier card where it was.
+  function frShow(el) {
+    if (frCardEl && frCardEl.parentNode === messagesEl) messagesEl.replaceChild(el, frCardEl);
+    else {
+      var near = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
+      messagesEl.appendChild(el);
+      if (near) messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+    frCardEl = el;
+  }
+  function frDrop() { if (frCardEl && frCardEl.parentNode) frCardEl.remove(); frCardEl = null; }
+
+  function frDoneCard(id) {
+    frShow(frCard("🎉 Not strangers anymore!", frNameRow(id, function () {
+      frShow(frCard("🎉 Not strangers anymore!", [frSub("Saved as " + frNameOf(id))]));
+    })));
+  }
+
+  /* An invite to me: a card on home (or in the chat screen when a chat is
+     open there), for 30 seconds. */
+  function frInvited(id) {
+    frEndIncoming();
+    var el = frCard("💬 " + frNameOf(id) + " wants to chat", [
+      frBtn("Chat now", false, function () {
+        if (!socket || !socket.connected) { toast("Could not reach the chat service. Try again."); frEndIncoming(); return; }
+        frIncoming.accepted = true;
+        socket.emit("fr:accept", { id: id });
+        el.remove();
+        if (screens.chat.hidden) { gen++; show("chat"); }
+        setState("searching");
+        statusEl.textContent = "Connecting to " + frNameOf(id) + "...";
+      }),
+      frBtn("Later", true, function () {
+        if (socket && socket.connected) socket.emit("fr:decline-invite", { id: id });
+        frEndIncoming();
+      })
+    ]);
+    frIncoming = { id: id, el: el, accepted: false, timer: setTimeout(frEndIncoming, 30000) };
+    if (!screens.chat.hidden) { messagesEl.appendChild(el); messagesEl.scrollTop = messagesEl.scrollHeight; }
+    else $("fr-home-slot").appendChild(el);
+    frDraw();
+    sound("match");
+    alertAway("invite");
+  }
+  function frEndIncoming() {
+    if (!frIncoming) return;
+    clearTimeout(frIncoming.timer);
+    if (frIncoming.el && frIncoming.el.parentNode && !frIncoming.accepted) frIncoming.el.remove();
+    frIncoming = null;
+    frDraw();
+  }
+  function frStopInvite() {
+    if (!frInviting) return;
+    clearTimeout(frInviting.timer);
+    frInviting = null;
+  }
+  function frInvite(id) {
+    if (!frGet(id)) return;
+    ensureSocket();
+    if (!socket || !socket.connected) { toast("Could not reach the chat service. Try again."); return; }
+    frStopInvite();
+    frInviting = { id: id, timer: setTimeout(function () {
+      if (socket && socket.connected) socket.emit("fr:cancel-invite", { id: id });
+      frStopInvite();
+      toast("No answer from " + frNameOf(id) + ".");
+      frDraw();
+    }, 30000) };
+    socket.emit("fr:invite", { id: id });
+    frDraw();
+  }
+
+  /* Home list: refresh the online status of friends every 20 s while the
+     home screen is visible (needs the chat connection, so it is opened). */
+  function frHome() {
+    clearTimeout(frTimer);
+    frDraw();
+    if (screens.home.hidden || !frAll().length) return;
+    if (!document.hidden) {
+      ensureSocket();
+      if (socket && socket.connected) frSendList();
+      else if (socket) socket.connect();
+    }
+    frTimer = setTimeout(frHome, 20000);
+  }
+
+  /* Draw the friends button (badge) and the sheet rows. */
+  function frDraw() {
+    var l = frAll();
+    var btn = $("fr-open");
+    if (!btn) return;
+    var on = l.filter(function (f) { return frStatus[f.id] === "on"; }).length;
+    var invite = !!(frIncoming && !frIncoming.accepted);
+    btn.hidden = !l.length;
+    btn.classList.toggle("has-invite", invite);
+    var badge = $("fr-badge");
+    badge.hidden = !on && !invite;
+    badge.textContent = invite ? "1" : String(on);
+    btn.setAttribute("aria-label", "Your friends" + (on ? ", " + on + " online" : ""));
+    $("friends-n").textContent = on ? on + " online" : l.length + (l.length === 1 ? " friend" : " friends");
+    var dlg = $("dlg-friends");
+    if (!l.length && dlg.open) dlg.close();
+    var ul = $("fr-list");
+    ul.textContent = "";
+    ul.hidden = !l.length;
+    l.forEach(function (f) {
+      var li = document.createElement("li");
+      if (frEditing === f.id) {
+        var parts = frNameRow(f.id, function () { frEditing = ""; frDraw(); });
+        li.appendChild(parts[0]);
+        li.appendChild(parts[1]);
+        li.appendChild(frBtn2("Remove", "red", function () {
+          if (!confirm("Remove " + f.n + " from your friends?")) return;
+          if (socket && socket.connected) socket.emit("fr:remove", { id: f.id });
+          frEditing = "";
+          frRemoveLocal(f.id);
+        }));
+        li.appendChild(frBtn2("✕", "g", function () { frEditing = ""; frDraw(); }, "Close"));
+        ul.appendChild(li);
+        setTimeout(function () { parts[0].focus(); }, 0);
+        return;
+      }
+      var st = frStatus[f.id] || "";
+      var dot = document.createElement("span");
+      dot.className = "st " + st;
+      var nm = document.createElement("span");
+      nm.className = "nm";
+      nm.textContent = f.n;
+      var small = document.createElement("small");
+      var inviting = frInviting && frInviting.id === f.id;
+      small.textContent = inviting ? "Inviting..." : st === "on" ? "Online" : st === "busy" ? "In a chat" : st === "off" ? "Offline" : "";
+      nm.appendChild(small);
+      li.appendChild(dot);
+      li.appendChild(nm);
+      li.appendChild(frBtn2("⋯", "g", function () { frEditing = f.id; frDraw(); }, "Rename or remove " + f.n));
+      if (inviting) {
+        li.appendChild(frBtn2("Cancel", "g", function () { if (socket) socket.emit("fr:cancel-invite", { id: f.id }); frStopInvite(); frDraw(); }));
+      } else {
+        var go = frBtn2("Chat", "", function () { frInvite(f.id); });
+        go.disabled = st !== "on" || !!frInviting;
+        li.appendChild(go);
+      }
+      ul.appendChild(li);
+    });
+  }
+  function frBtn2(text, cls, fn, label) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    if (cls) b.className = cls;
+    if (label) b.setAttribute("aria-label", label);
+    b.addEventListener("click", fn);
+    return b;
+  }
+
+  $("fr-open").addEventListener("click", function () {
+    frEditing = "";
+    frDraw();
+    $("dlg-friends").showModal();
+    frHome();
+  });
+  // Tap outside the sheet closes it.
+  $("dlg-friends").addEventListener("click", function (e) {
+    var r = e.currentTarget.getBoundingClientRect();
+    if (e.target === e.currentTarget && (e.clientY < r.top || e.clientY > r.bottom || e.clientX < r.left || e.clientX > r.right)) e.currentTarget.close();
+  });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden && !screens.home.hidden) frHome(); });
+
   /* Initial paint */
+  frHome();
   setState("idle");
 })();

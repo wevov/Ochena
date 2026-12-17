@@ -9,18 +9,23 @@ Talk to one random stranger. Ochena is an anonymous, one-on-one text chat that p
 ## Features
 
 - **Anonymous 1-on-1 chat** with a random stranger, in English or Bangla (Bengali font included).
+- **Matchmaking scope** — on the rules screen, choose **🌍 Worldwide** (meet anyone) or **🇧🇩 Only Bangladesh** (meet only people whose connection is in Bangladesh). The choice is remembered in the browser, and both sides' choices are enforced: someone who chose "Only Bangladesh" is never matched with a person outside Bangladesh, even if that person chose Worldwide.
+- **Stranger's country flag** — when two people from different countries are matched, each sees a small flag and country pill in the chat header (for example "From Bangladesh"), plus a flag on the first system line. People in the same country see no flag. A VPN shows the VPN's country.
+- **Friends ("Not strangers anymore?")** — after 10 text messages from **each** side, both people get a small card asking *Not strangers anymore?* If **both** tap yes, each can give the other a name. The name (and the friend list) stays on that phone only — no phone number, no profile, no name is ever shared. Friends see each other's online status (on / in a chat / offline) and can invite each other to a new chat with one tap (30 s to answer, one invite at a time, max 3 invites per 2 minutes). You can remove a friend at any time, a friendship neither side uses for 90 days quietly expires, and **Report** or **Block** in a chat with a friend ends the friendship instantly — a blocked stranger is never matched with you again.
 - **Emoji reactions**, Messenger-style: tap any message to open the reaction bar (laugh, heart, wow, sad, angry, like), tap the same emoji again to remove it. Both strangers see the badge under the message.
 - **Reply to a message**: the quoted message appears inside your bubble, and clicking a quote jumps back to the original. Swipe a message to the right on a phone to reply.
 - **Typing indicator** and **read receipts** (Sent / Seen).
 - **File sharing**: images, video, PDF and any file up to 80 MB, rendered inline with a fullscreen viewer.
-- **Matchmaking scope** — on the rules screen, choose **🌍 Worldwide** (meet anyone) or **🇧🇩 Only Bangladesh** (meet only people whose connection is in Bangladesh). The choice is remembered in the browser, and both sides' choices are enforced: someone who chose "Only Bangladesh" is never matched with a person outside Bangladesh, even if that person chose Worldwide.
-- **Stranger's country flag** — when two people from different countries are matched, each sees a small flag and country pill in the chat header (for example "From Bangladesh"), plus a flag on the first system line. People in the same country see no flag. A VPN shows the VPN's country.
 - **Next stranger** with one tap (tap twice to confirm), **report** and **block**.
 - **Light and dark mode**, mobile-first layout that also works on desktop.
 - **Live online counter** on the home page.
 - **18+ gate** with community rules before the first chat.
 
 ![Chat](screenshots/chat-light.png) ![Chat dark](screenshots/chat-dark.png)
+
+![Choose who you meet](screenshots/gate-scope-bd.png) ![A stranger from another country](screenshots/chat-country-pill.png)
+
+![Friends on the home screen](screenshots/friends-list.png) ![Chatting with a friend](screenshots/friend-chat.png)
 
 ## Tech stack
 
@@ -41,24 +46,27 @@ npm start
 
 Then open <http://localhost:3000>. To test the chat, open a second browser window (or an incognito window) at the same address — the two visitors are matched with each other.
 
-> The server needs no database and stores nothing on disk: pairs, messages and files live only in memory for as long as the chat lasts.
+> The server needs no database. Pairs, messages and files live only in memory for as long as the chat lasts. The only files on disk are `data.json` (friend pairs and block pairs — random device ids only, never names or messages) and `reports.log` (created only when someone reports a chat). Delete both and nothing else is lost.
 
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `3000` | Port the HTTP + Socket.IO server listens on |
+| `ALLOW_CLIENT_GEO` | off | Test only. Set to `1` to let a socket client declare its own country (`setInterests` with a `location`) — used by the local test bots to simulate people in Bangladesh, Hong Kong, etc. Leave it off in production: with it off, a client-supplied location is ignored and every visitor's country comes from the server's own detection |
 
-Optional matchmaking signals (sent by the client): interests (comma-separated keywords), country, identity and "looking for" filters — used to prefer similar strangers, with random fallback.
+Optional matchmaking signals (sent by the client): interests (comma-separated keywords), identity and "looking for" filters — used to prefer similar strangers, with random fallback.
 
-The country of every visitor is detected **server-side**: a CDN country header (`cf-ipcountry`, as set by Cloudflare) wins when present; otherwise the connection IP is looked up (ipapi.co, then ipinfo.io, then ipwho.is). Clients cannot fake it: the "Only Bangladesh" scope (`matchCountry: "BD"`) only ever pairs two connections that the server itself placed in Bangladesh.
+The country of every visitor is detected **server-side**: a CDN country header (`cf-ipcountry`, as set by Cloudflare) wins when present; otherwise the connection IP is looked up (ipapi.co, then ipinfo.io, then ipwho.is). Clients cannot fake it: the browser never sends a country, and a client-supplied `location` is ignored unless the server was started with `ALLOW_CLIENT_GEO=1` (test mode). The "Only Bangladesh" scope (`matchCountry: "BD"`) only ever pairs two connections that the server itself placed in Bangladesh.
 
 ## Project structure
 
 ```
 ochena/
-├── server.js                 # Express + Socket.IO: matchmaking, relay, file pass-through
+├── server.js                 # Express + Socket.IO: matchmaking, relay, friends, file pass-through
 ├── package.json
+├── data.json                 # created at runtime: friend pairs + block pairs (random ids only)
+├── reports.log               # created at runtime: reported chats (last 50 messages)
 ├── public/
 │   ├── index.html             # Home, 18+ gate and the chat screen
 │   ├── help.html              # Help Center, feedback, terms, privacy, safety pages
@@ -75,13 +83,24 @@ ochena/
 
 | Event | Direction | Payload |
 | --- | --- | --- |
-| `newMatch` / `setInterests` | client → server | start matchmaking. `newMatch` carries the gate-screen scope: `{ matchCountry: "BD" }` for Only Bangladesh, `{ matchCountry: "" }` for Worldwide |
+| `newMatch` / `setInterests` | client → server | start matchmaking. `newMatch` carries the gate-screen scope: `{ matchCountry: "BD" }` for Only Bangladesh, `{ matchCountry: "" }` for Worldwide. `setInterests` also accepts a `location` (`{ country, countryCode }`), honored only when the server runs with `ALLOW_CLIENT_GEO=1` |
 | `partner` / `searching` / `clearChat` | server → client | match found / still looking / wipe the old conversation. `partner` carries `{ country, countryCode, you: { country, countryCode }, interests }` — the stranger's country plus your own, so the header flag pill appears only when the two differ |
 | `chatMessage` | both ways | `{ id, text, reply?: { id, who, text } }` or `{ id, file: { name, type, size, data } }` |
 | `messageReaction` | both ways | `{ id, emoji }` — emoji name or `""` to remove |
 | `typing` / `message-seen` | both ways | typing indicator / read receipt |
 | `onlineCount` | server → client | live user count |
 | `partner-left` | server → client | the stranger disconnected |
+| `device` | client → server | `{ id }` — this phone's random 12-hex device id, sent on every connect. The only identifier the server ever knows |
+| `endChat` | client → server | leave the chat and the waiting queue without closing the connection (people with friends stay reachable) |
+| `fr:offer` | server → client | both sides sent 10 text messages: show the "Not strangers anymore?" card (once per chat) |
+| `fr:add` / `fr:yes` / `fr:no` | client → server | my answer to the offer / their request |
+| `fr:sent` / `fr:req` / `fr:done` / `fr:off` | server → client | request sent, waiting — they said yes first — friendship created (`{ id }` = the friend's device id) — the card goes away |
+| `fr:list` | client → server | `{ ids }` — ask for the online status of my friends |
+| `fr:status` | server → client | `{ l: [{ id, st: on\|busy\|off }], gone: [ids] }` — statuses plus friendships that no longer exist |
+| `fr:invite` / `fr:accept` / `fr:decline-invite` / `fr:cancel-invite` | client → server | invite a friend to chat / accept / decline / cancel (30 s window, rate limited) |
+| `fr:incoming` / `fr:decline` / `fr:invite-cancelled` | server → client | a friend invites you — your invite was answered (`why`: off / busy / later / slow / timeout / gone) — the invite went away |
+| `fr:remove` | client → server | remove a friend (the other side is told `fr:gone` at once) |
+| `report` / `block` | client → server | `{ reason }` — report the current partner (chat ends, friendship ends, the last 50 messages go to `reports.log`) / block them (also ends matching forever) |
 
 ## Deploy
 

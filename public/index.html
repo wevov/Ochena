@@ -81,6 +81,10 @@
   <!-- Screen 1: landing -->
   <section id="screen-home" class="screen screen-home" aria-labelledby="home-title">
     <div class="top-bar">
+      <button type="button" class="icon-btn fr-btn" id="fr-open" hidden aria-haspopup="dialog" aria-label="Your friends" title="Your friends">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.3-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><circle cx="17" cy="9" r="2.8"/><path d="M16.5 14.6c2.6.2 4.4 1.9 5 5.4"/></svg>
+        <i class="fr-badge" id="fr-badge" hidden></i>
+      </button>
       <button type="button" class="icon-btn theme-btn" aria-label="Switch to dark mode" title="Dark or light mode">
         <svg class="ico-moon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="currentColor"/></svg>
         <svg class="ico-sun" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="4.5" fill="currentColor"/><path d="M12 1.5v3M12 19.5v3M1.5 12h3M19.5 12h3M4.6 4.6l2.1 2.1M17.3 17.3l2.1 2.1M4.6 19.4l2.1-2.1M17.3 6.7l2.1-2.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -214,6 +218,15 @@
     </form>
   </dialog>
 
+  <!-- Friends sheet: who is online, rename, remove, invite to chat -->
+  <dialog id="dlg-friends" class="fr-sheet" aria-labelledby="friends-title">
+    <div class="grab" aria-hidden="true"></div>
+    <h2 id="friends-title">Your friends <span id="friends-n"></span></h2>
+    <ul class="fr-list" id="fr-list"></ul>
+    <p class="fr-hint">Strangers you both chose to keep. The names you give them stay on this phone.</p>
+    <button type="button" class="btn btn-ghost fr-close" data-close>Close</button>
+  </dialog>
+
   <!-- Block dialog -->
   <dialog id="dlg-block" class="dlg" aria-labelledby="block-title">
     <form method="dialog">
@@ -238,10 +251,13 @@
     </form>
   </dialog>
 
+  <!-- Invite cards from friends (fixed slot, visible on home and gate) -->
+  <div class="fr-slot" id="fr-home-slot"></div>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="assets/js/chat.js?v=6"></script>
+  <script src="assets/js/chat.js?v=7"></script>
 </body>
 
 </html>

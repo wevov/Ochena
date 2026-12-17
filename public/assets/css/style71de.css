@@ -746,3 +746,50 @@ html.in-chat .screen-chat { position: fixed; top: 0; left: 0; right: 0; height: 
   text-overflow: ellipsis; white-space: nowrap; pointer-events: none;
 }
 @media (prefers-reduced-motion: reduce) { .fs-viewer { animation: none; } }
+
+/* ================= friends ("Not strangers anymore?") ================= */
+
+/* The small card inside the chat: one title line and one row of controls.
+   Always the same size so the message list never jumps. */
+.fr-card { align-self: center; width: 232px; min-height: 68px; flex: none; display: flex; flex-direction: column; justify-content: center; box-sizing: border-box; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 8px 10px; margin: 4px 0; font-size: .75rem; text-align: center; box-shadow: 0 2px 8px rgba(16, 35, 27, .06); color: var(--ink); }
+.fr-card b { display: block; margin-bottom: 6px; font-size: .75rem; line-height: 1.25; white-space: normal; overflow-wrap: break-word; }
+.fr-card .r2 { display: flex; gap: 6px; justify-content: center; align-items: center; }
+.fr-card button { border: 0; border-radius: 99px; padding: 4px 12px; font: 600 .75rem var(--font); background: var(--green); color: var(--on-green); cursor: pointer; }
+.fr-card button.g { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+.fr-card .sub { color: var(--muted); line-height: 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fr-card input { font: .75rem var(--font); border: 1px solid var(--green); border-radius: 99px; padding: 3px 10px; width: 120px; color: var(--ink); background: var(--card); }
+
+/* The friends button in the top corner, with its online-count badge. */
+.fr-btn { position: relative; overflow: visible; }
+.fr-badge { position: absolute; top: -3px; right: -5px; min-width: 17px; height: 17px; box-sizing: border-box; padding: 0 4px; border-radius: 9px; background: #1fa77a; color: #fff; font: 700 10px/13px var(--font); font-style: normal; text-align: center; border: 2px solid var(--bg); }
+.fr-btn.has-invite .fr-badge { background: var(--brand-red); }
+
+/* Fixed slot where an incoming invite card appears on home / gate. */
+.fr-slot { position: fixed; left: 0; right: 0; top: calc(52px + env(safe-area-inset-top)); z-index: 20; display: flex; justify-content: center; pointer-events: none; }
+.fr-slot > * { pointer-events: auto; box-shadow: 0 8px 24px rgba(16, 35, 27, .16); }
+.fr-slot:empty { display: none; }
+
+/* The friends sheet (bottom sheet on phones, centered card on desktop). */
+.fr-sheet { margin: auto 0 0; width: 100%; max-width: 100%; box-sizing: border-box; border: 0; border-radius: 22px 22px 0 0; padding: 10px 16px calc(18px + env(safe-area-inset-bottom)); background: var(--card); color: var(--ink); box-shadow: 0 -8px 30px rgba(0, 0, 0, .15); }
+@media (min-width: 560px) { .fr-sheet { max-width: 420px; margin: auto; border-radius: 22px; } }
+.fr-sheet::backdrop { background: rgba(16, 35, 27, .38); }
+.fr-sheet .grab { width: 40px; height: 4px; border-radius: 2px; background: var(--line); margin: 0 auto 12px; }
+.fr-sheet h2 { margin: 0 0 6px; font-size: 1rem; display: flex; justify-content: space-between; }
+.fr-sheet h2 span { color: var(--muted); font-weight: 400; font-size: .85rem; }
+.fr-hint { margin: 10px 0 12px; color: var(--muted); font-size: .75rem; text-align: center; }
+.fr-close { width: 100%; }
+
+/* The friend rows: status dot, name, edit, chat. */
+.fr-list { list-style: none; margin: 0; padding: 0; max-height: 50vh; overflow-y: auto; }
+.fr-list li { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line); font-size: .85rem; }
+.fr-list li:first-child { border-top: 0; }
+.fr-list .st { width: 9px; height: 9px; border-radius: 50%; background: var(--line); flex: none; }
+.fr-list .st.on { background: #1fa77a; }
+.fr-list .st.busy { background: #d99a1b; }
+.fr-list .nm { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fr-list .nm small { display: block; font-weight: 400; color: var(--muted); font-size: .7rem; }
+.fr-list button { border: 0; border-radius: 99px; padding: 5px 11px; font: 700 .75rem var(--font); background: var(--green); color: var(--on-green); cursor: pointer; flex: none; }
+.fr-list button:disabled { background: var(--line); color: var(--muted); cursor: default; }
+.fr-list button.g { background: transparent; color: var(--muted); border: 1px solid var(--line); padding: 4px 8px; }
+.fr-list button.red { background: transparent; color: var(--red); border: 1px solid var(--line); }
+.fr-list input { flex: 1; min-width: 0; font: .8rem var(--font); border: 1px solid var(--green); border-radius: 99px; padding: 4px 10px; color: var(--ink); background: var(--card); }

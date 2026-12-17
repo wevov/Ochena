@@ -19,6 +19,9 @@ Thumbs.db
 *.zip
 .zcode-site/
 
+# Runtime data (friends/blocks and reported chats - random ids only)
+data.json
+
 # Editors
 .vscode/
 .idea/

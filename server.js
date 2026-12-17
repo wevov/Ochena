@@ -17,6 +17,16 @@
  *  - Online user count broadcast
  *  - IP-based country detection (CDN country header first, then ipapi.co +
  *    ipinfo.io + ipwho.is fallbacks)
+ *  - Friends ("Not strangers anymore?"): after 10 text messages from EACH
+ *    side both get the offer; both must say yes. Friend ids are random
+ *    12-hex device ids (no phone numbers, no profiles, no names shared).
+ *    The name you give a friend stays on your phone only. Friends see each
+ *    other's online status and can invite each other to chat again. A friend
+ *    can be removed anytime; Report or Block ends the friendship instantly.
+ *    Friendships and blocks survive a server restart (data.json).
+ *  - Server-side block list: a blocked stranger is never matched with you
+ *    again. Reports store the last 50 messages of the chat for review
+ *    (reports.log) - normal chats are never stored.
  */
 
 const express = require('express');
@@ -54,6 +64,277 @@ app.use((req, res, next) => {
 // ------------------------------------------------------------------
 let waitingUsers = [];
 let onlineUsers = 0;
+
+// ------------------------------------------------------------------
+// Friends ("Not strangers anymore?") - server side
+//
+// Privacy model (mirrors twostrangers.bd):
+//   - Every browser generates a random 12-hex DEVICE id (kept in
+//     localStorage). That id is the only thing the server ever learns
+//     about a person: no phone number, no profile, no name.
+//   - A friendship is just a pair of device ids. The names people give
+//     their friends never leave the phone (localStorage only).
+//   - The offer ("Not strangers anymore?") is shown to both only after
+//     each side sent 10 text messages in that chat, and only once per
+//     chat. BOTH must say yes; nothing happens otherwise.
+//   - Friends can see each other's online status (on / in a chat / off)
+//     and invite each other to a new chat. One invite at a time, with a
+//     30 s timeout and a rate limit.
+//   - Removing a friend, reporting or blocking them ends the friendship
+//     instantly on both sides. Blocking also stops future matching.
+// ------------------------------------------------------------------
+const fs = require('fs');
+
+const FR_MSGS_NEEDED = 10;      // clean text messages from EACH side before the offer
+const FR_INVITE_TTL = 35000;    // a pending invite dies after 35 s (client gives up at 30 s)
+const FR_INVITE_WINDOW = 120000;// rate limit window for outgoing invites
+const FR_INVITE_MAX = 3;        // max outgoing invites per window
+const FR_PAIR_TTL = 90 * 24 * 3600 * 1000;  // a friendship unused for 90 days expires
+
+// Test-harness switch: when ALLOW_CLIENT_GEO=1, a socket client may declare its
+// own country via setInterests({ location }) — used only by the test bots to
+// simulate people in Bangladesh / Hong Kong / etc. In production (default) the
+// client-supplied location is IGNORED: every visitor's country comes from the
+// server's own detection (CDN country header or IP lookup), so nobody can fake
+// their way into the "Only Bangladesh" pool from the browser console.
+const ALLOW_CLIENT_GEO = process.env.ALLOW_CLIENT_GEO === '1';
+const DATA_FILE = path.join(__dirname, 'data.json');
+const REPORTS_FILE = path.join(__dirname, 'reports.log');
+
+const deviceSockets = new Map();   // deviceId -> Set<socket> (a phone can have several tabs)
+const pendingInvites = new Map();  // targetId -> { fromId, at } (one incoming invite per target)
+const inviteTimes = new Map();     // fromId -> [timestamps] for rate limiting
+
+/** Friendships: Map<"a|b"> (sorted pair) -> last chat timestamp. */
+let friendPairs = new Map();
+/** Blocks: deviceId -> Set<deviceId I blocked>. */
+let blockLists = new Map();
+
+function validDeviceId(id) {
+  return /^[0-9a-f]{12}$/.test(String(id || '').toLowerCase());
+}
+function pairKey(a, b) { return [a, b].sort().join('|'); }
+function areFriends(a, b) {
+  return !!(a && b && friendPairs.has(pairKey(a, b)));
+}
+function addFriendship(a, b) {
+  friendPairs.set(pairKey(a, b), Date.now());
+  saveData();
+}
+function removeFriendship(a, b) {
+  const had = friendPairs.delete(pairKey(a, b));
+  if (had) saveData();
+  return had;
+}
+function blockedSet(id) {
+  let s = blockLists.get(id);
+  if (!s) { s = new Set(); blockLists.set(id, s); }
+  return s;
+}
+function isBlocked(a, b) {
+  // a blocked b?
+  const s = blockLists.get(a);
+  return !!(s && s.has(b));
+}
+
+function loadData() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    if (Array.isArray(raw.friends)) {
+      const now = Date.now();
+      raw.friends.forEach(p => {
+        if (Array.isArray(p) && p.length >= 2 && validDeviceId(p[0]) && validDeviceId(p[1])) {
+          const at = Number(p[2]) || now;
+          if (now - at < FR_PAIR_TTL) friendPairs.set(pairKey(p[0], p[1]), at);
+        }
+      });
+    }
+    if (raw.blocks && typeof raw.blocks === 'object') {
+      for (const [k, list] of Object.entries(raw.blocks)) {
+        if (!validDeviceId(k) || !Array.isArray(list)) continue;
+        const s = new Set(list.filter(validDeviceId));
+        if (s.size) blockLists.set(k, s);
+      }
+    }
+    console.log(`Loaded ${friendPairs.size} friendships, ${blockLists.size} block lists from data.json`);
+  } catch (e) {
+    /* first boot: no data yet */
+  }
+}
+let saveTimer = null;
+function saveData() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const data = {
+      friends: Array.from(friendPairs.entries()).map(([k, at]) => [...k.split('|'), at]),
+      blocks: {}
+    };
+    for (const [k, s] of blockLists.entries()) data.blocks[k] = Array.from(s);
+    try { fs.writeFileSync(DATA_FILE, JSON.stringify(data)); } catch (e) { console.warn('data.json write failed:', e.message); }
+  }, 150);
+}
+loadData();
+
+// Expire friendships nobody used for 90 days (checked once an hour).
+setInterval(() => {
+  const now = Date.now();
+  let changed = false;
+  for (const [k, at] of friendPairs.entries()) {
+    if (now - at > FR_PAIR_TTL) { friendPairs.delete(k); changed = true; }
+  }
+  if (changed) saveData();
+}, 3600 * 1000).unref();
+
+function registerDevice(socket, id) {
+  id = String(id || '').toLowerCase();
+  if (!validDeviceId(id)) return;
+  socket.deviceId = id;
+  let set = deviceSockets.get(id);
+  if (!set) { set = new Set(); deviceSockets.set(id, set); }
+  set.add(socket);
+}
+
+/** on = has a live connection, busy = in a chat, off = not connected. */
+function statusOf(deviceId) {
+  const set = deviceSockets.get(deviceId);
+  if (!set || !set.size) return 'off';
+  for (const s of set) if (s.partner) return 'busy';
+  return 'on';
+}
+
+function socketsOf(deviceId) {
+  const set = deviceSockets.get(deviceId);
+  return set && set.size ? Array.from(set) : [];
+}
+
+/** Reset per-chat counters (message count, friend-offer flags, report log). */
+function resetChatState(socket) {
+  socket.chatMsgs = 0;
+  socket.frOffered = false;
+  socket.frYes = false;
+  socket.frNo = false;
+  socket.chatLog = [];
+}
+
+/** Tell every tab of a device that a friendship is gone (removed / reported / blocked). */
+function notifyFriendGone(whoRemoved, otherId) {
+  socketsOf(otherId).forEach(s => s.emit('fr:gone', { id: whoRemoved }));
+}
+
+/** End the current partnership of a socket (used by report, block, endChat). */
+function endPartnership(socket) {
+  const p = socket.partner;
+  if (!p) return;
+  p.emit('partner-left');
+  p.partner = null;
+  socket.partner = null;
+}
+
+/** End any friendship between two devices and tell both sides. */
+function endFriendship(a, b) {
+  if (!a || !b || !areFriends(a, b)) return;
+  removeFriendship(a, b);
+  notifyFriendGone(a, b);
+  notifyFriendGone(b, a);
+}
+
+/** Match two specific sockets (a friend invite was accepted). */
+function directMatch(a, b) {
+  if (!a || !b || a === b || a.partner || b.partner) return false;
+  waitingUsers = waitingUsers.filter(u => u.socket.id !== a.id && u.socket.id !== b.id);
+  a.partner = b;
+  b.partner = a;
+  resetChatState(a);
+  resetChatState(b);
+  a.emit('clearChat');
+  b.emit('clearChat');
+  const friends = !!(a.deviceId && b.deviceId);
+  if (friends) {
+    friendPairs.set(pairKey(a.deviceId, b.deviceId), Date.now());
+    saveData();
+  }
+  a.emit('partner', {
+    id: b.id,
+    country: b.country || 'Unknown',
+    countryCode: b.countryCode || 'UN',
+    you: { country: a.country || 'Unknown', countryCode: a.countryCode || 'UN' },
+    friend: friends ? b.deviceId : null
+  });
+  b.emit('partner', {
+    id: a.id,
+    country: a.country || 'Unknown',
+    countryCode: a.countryCode || 'UN',
+    you: { country: b.country || 'Unknown', countryCode: b.countryCode || 'UN' },
+    friend: friends ? a.deviceId : null
+  });
+  console.log(`Friend chat: ${a.id} <-> ${b.id}`);
+  return true;
+}
+
+/** The offer: after enough clean messages from BOTH sides, ask both once. */
+function maybeFriendOffer(sender) {
+  const p = sender.partner;
+  if (!p || !sender.deviceId || !p.deviceId) return;
+  if (sender.frOffered || p.frOffered) return;         // once per chat
+  if (sender.frNo || p.frNo) return;                   // someone already said no
+  if (areFriends(sender.deviceId, p.deviceId)) return; // already friends
+  if (isBlocked(sender.deviceId, p.deviceId) || isBlocked(p.deviceId, sender.deviceId)) return;
+  if ((sender.chatMsgs || 0) < FR_MSGS_NEEDED || (p.chatMsgs || 0) < FR_MSGS_NEEDED) return;
+  sender.frOffered = true;
+  p.frOffered = true;
+  sender.emit('fr:offer');
+  p.emit('fr:offer');
+  console.log(`Friend offer in chat ${sender.id} <-> ${p.id}`);
+}
+
+/** One side said yes (fr:add from the offer card, fr:yes from the request card). */
+function friendYes(socket) {
+  const p = socket.partner;
+  if (!p || !socket.deviceId || !p.deviceId) return;
+  if (areFriends(socket.deviceId, p.deviceId)) return;
+  socket.frYes = true;
+  if (p.frYes) {
+    // Both said yes: create the friendship, tell both sides who their friend is.
+    addFriendship(socket.deviceId, p.deviceId);
+    socket.emit('fr:done', { id: p.deviceId });
+    p.emit('fr:done', { id: socket.deviceId });
+    console.log(`Friendship created: ${socket.deviceId} <-> ${p.deviceId}`);
+  } else if (p.frNo) {
+    socket.emit('fr:off');
+  } else {
+    socket.emit('fr:sent');
+    p.emit('fr:req');
+  }
+}
+
+/** Clean up invites that involve a device when it goes fully offline. */
+function dropInvitesFor(deviceId) {
+  // An invite TO me that I can no longer answer: tell the inviter I am offline.
+  const incoming = pendingInvites.get(deviceId);
+  if (incoming) {
+    pendingInvites.delete(deviceId);
+    socketsOf(incoming.fromId).forEach(s => s.emit('fr:decline', { id: deviceId, why: 'off' }));
+  }
+  // Invites I sent: cancel them on the targets' screens.
+  for (const [targetId, inv] of pendingInvites.entries()) {
+    if (inv.fromId === deviceId) {
+      pendingInvites.delete(targetId);
+      socketsOf(targetId).forEach(s => s.emit('fr:invite-cancelled', { id: deviceId }));
+    }
+  }
+}
+
+// Expire stale invites (client gives up at 30 s; server sweeps at 35 s).
+setInterval(() => {
+  const now = Date.now();
+  for (const [targetId, inv] of pendingInvites.entries()) {
+    if (now - inv.at > FR_INVITE_TTL) {
+      pendingInvites.delete(targetId);
+      socketsOf(inv.fromId).forEach(s => s.emit('fr:decline', { id: targetId, why: 'timeout' }));
+      socketsOf(targetId).forEach(s => s.emit('fr:invite-cancelled', { id: inv.fromId }));
+    }
+  }
+}, 5000).unref();
 
 // ------------------------------------------------------------------
 // Public REST endpoint: current online user count.
@@ -258,6 +539,9 @@ function findMatchingUser(socket, interests, location, filters = {}) {
   // fresh as the snapshot captured at setInterests time.
   const passesUserFilters = (u) => {
     if (!u || !u.socket || u.socket.id === socket.id) return false;
+    // Blocked (either direction): never match these two people again.
+    if (socket.deviceId && u.socket.deviceId &&
+        (isBlocked(socket.deviceId, u.socket.deviceId) || isBlocked(u.socket.deviceId, socket.deviceId))) return false;
     // === My filters vs candidate ===
     // Country filter: I want a partner from matchCountry (e.g. "Only Bangladesh")
     if (matchCountry && ((u.socket.countryCode || 'UN') !== matchCountry)) return false;
@@ -313,8 +597,22 @@ function createMatch(user1, user2) {
   user1.socket.partner = user2.socket;
   user2.socket.partner = user1.socket;
 
+  // Fresh chat: reset the friend-offer counters and the report log.
+  resetChatState(user1.socket);
+  resetChatState(user2.socket);
+
   user1.socket.emit('clearChat');
   user2.socket.emit('clearChat');
+
+  // Two friends who found each other again by chance: say so (the "friend"
+  // field carries the other person's device id so each phone can show the
+  // name it gave them) and refresh the pair's last-chat time.
+  const friendPair = !!(user1.socket.deviceId && user2.socket.deviceId &&
+    areFriends(user1.socket.deviceId, user2.socket.deviceId));
+  if (friendPair) {
+    friendPairs.set(pairKey(user1.socket.deviceId, user2.socket.deviceId), Date.now());
+    saveData();
+  }
 
   // Use the LIVE socket geo values (not the queue-time snapshot): server-side
   // detection may resolve AFTER the user was queued, and the live value is
@@ -327,7 +625,8 @@ function createMatch(user1, user2) {
     country: user2.socket.country || user2.country || 'Unknown',
     countryCode: user2.socket.countryCode || user2.countryCode || 'UN',
     you: { country: user1.socket.country || user1.country || 'Unknown', countryCode: user1.socket.countryCode || user1.countryCode || 'UN' },
-    interests: (user2.interests || []).filter(i => (user1.interests || []).includes(i))
+    interests: (user2.interests || []).filter(i => (user1.interests || []).includes(i)),
+    friend: friendPair ? user2.socket.deviceId : null
   });
 
   user2.socket.emit('partner', {
@@ -335,7 +634,8 @@ function createMatch(user1, user2) {
     country: user1.socket.country || user1.country || 'Unknown',
     countryCode: user1.socket.countryCode || user1.countryCode || 'UN',
     you: { country: user2.socket.country || user2.country || 'Unknown', countryCode: user2.socket.countryCode || user2.countryCode || 'UN' },
-    interests: (user1.interests || []).filter(i => (user2.interests || []).includes(i))
+    interests: (user1.interests || []).filter(i => (user2.interests || []).includes(i)),
+    friend: friendPair ? user1.socket.deviceId : null
   });
 
   console.log(`Matched ${user1.socket.id} (${user1.socket.country || user1.country}) with ${user2.socket.id} (${user2.socket.country || user2.country})`);
@@ -385,12 +685,170 @@ io.on('connection', socket => {
   socket.matchCountry = '';   // '' = any country
   socket.identity = '';       // '' = not specified (male/female/couple/nonbinary)
   socket.lookingFor = 'anyone';
+  resetChatState(socket);
 
   // Fire geolocation lookup in the background. Handlers below use
   // socket.country / socket.countryCode which will be updated when the
   // lookup resolves.
   detectCountry(socket).catch(err => {
     console.warn(`Geolocation failed for ${socket.id}:`, err.message);
+  });
+
+  // ---------- friends: device registration ----------
+  // The client sends its random 12-hex device id on every connect (also
+  // after reconnects). Friend ids, blocks and statuses key off it.
+  socket.on('device', data => {
+    registerDevice(socket, data && (data.id || data));
+  });
+
+  // ---------- friends: leave everything without closing the connection ----------
+  // People who have friends keep their socket open on the home screen (so
+  // friends see them online); endChat leaves the queue and any running chat.
+  socket.on('endChat', () => {
+    endPartnership(socket);
+    waitingUsers = waitingUsers.filter(u => u.socket.id !== socket.id);
+  });
+
+  // ---------- friends: the "Not strangers anymore?" handshake ----------
+  socket.on('fr:add', () => friendYes(socket));
+  socket.on('fr:yes', () => friendYes(socket));
+  socket.on('fr:no', () => {
+    socket.frNo = true;
+    const p = socket.partner;
+    // Silent on purpose: nobody is told "no", the other card simply goes away.
+    if (p) p.emit('fr:off');
+  });
+
+  // ---------- friends: list with online status ----------
+  socket.on('fr:list', data => {
+    const me = socket.deviceId;
+    if (!me || !data || !Array.isArray(data.ids)) return;
+    const ids = data.ids.filter(validDeviceId).slice(0, 50);
+    const l = [];
+    const gone = [];
+    ids.forEach(id => {
+      if (id === me) return;
+      if (areFriends(me, id)) l.push({ id, st: statusOf(id) });
+      else gone.push(id);
+    });
+    socket.emit('fr:status', { l, gone });
+  });
+
+  // ---------- friends: invite a friend to chat ----------
+  socket.on('fr:invite', data => {
+    const me = socket.deviceId;
+    const id = String((data && data.id) || '').toLowerCase();
+    if (!me || !validDeviceId(id)) return;
+    if (!areFriends(me, id)) { socket.emit('fr:decline', { id, why: 'gone' }); return; }
+    const targets = socketsOf(id);
+    if (!targets.length) { socket.emit('fr:decline', { id, why: 'off' }); return; }
+    if (targets.some(s => s.partner)) { socket.emit('fr:decline', { id, why: 'busy' }); return; }
+    if (pendingInvites.has(id)) { socket.emit('fr:decline', { id, why: 'later' }); return; }
+    // Rate limit: too many invites in a short time.
+    const now = Date.now();
+    const times = (inviteTimes.get(me) || []).filter(t => now - t < FR_INVITE_WINDOW);
+    if (times.length >= FR_INVITE_MAX) {
+      inviteTimes.set(me, times);
+      socket.emit('fr:decline', { id, why: 'slow' });
+      return;
+    }
+    times.push(now);
+    inviteTimes.set(me, times);
+    // One outgoing invite at a time: silently cancel an earlier one.
+    for (const [targetId, inv] of pendingInvites.entries()) {
+      if (inv.fromId === me) {
+        pendingInvites.delete(targetId);
+        socketsOf(targetId).forEach(s => s.emit('fr:invite-cancelled', { id: me }));
+      }
+    }
+    pendingInvites.set(id, { fromId: me, at: now });
+    targets.forEach(s => s.emit('fr:incoming', { id: me }));
+    console.log(`Invite: ${me} -> ${id}`);
+  });
+
+  // ---------- friends: accept an incoming invite ----------
+  socket.on('fr:accept', data => {
+    const me = socket.deviceId;
+    const fromId = String((data && data.id) || '').toLowerCase();
+    if (!me || !validDeviceId(fromId)) return;
+    const inv = pendingInvites.get(me);
+    if (!inv || inv.fromId !== fromId) {
+      // The invite is gone (expired or cancelled): nothing to accept.
+      socket.emit('fr:invite-cancelled', { id: fromId });
+      return;
+    }
+    pendingInvites.delete(me);
+    const fromSockets = socketsOf(fromId);
+    const free = fromSockets.filter(s => !s.partner);
+    if (socket.partner) {
+      // I got matched with a stranger in the meantime.
+      fromSockets.forEach(s => s.emit('fr:decline', { id: me, why: 'busy' }));
+      return;
+    }
+    if (!free.length) {
+      // The inviter left or is busy: show the "not available" note.
+      socket.emit('fr:invite-cancelled', { id: fromId });
+      fromSockets.forEach(s => s.emit('fr:decline', { id: me, why: 'busy' }));
+      return;
+    }
+    directMatch(free[0], socket);
+  });
+
+  // ---------- friends: decline / cancel an invite ----------
+  socket.on('fr:decline-invite', data => {
+    const me = socket.deviceId;
+    const id = String((data && data.id) || '').toLowerCase();
+    const inv = pendingInvites.get(me);
+    if (me && inv && inv.fromId === id) {
+      pendingInvites.delete(me);
+      socketsOf(id).forEach(s => s.emit('fr:decline', { id: me, why: 'later' }));
+    }
+  });
+  socket.on('fr:cancel-invite', data => {
+    const me = socket.deviceId;
+    const id = String((data && data.id) || '').toLowerCase();
+    const inv = pendingInvites.get(id);
+    if (me && inv && inv.fromId === me) {
+      pendingInvites.delete(id);
+      socketsOf(id).forEach(s => s.emit('fr:invite-cancelled', { id: me }));
+    }
+  });
+
+  // ---------- friends: remove a friend ----------
+  socket.on('fr:remove', data => {
+    const me = socket.deviceId;
+    const id = String((data && data.id) || '').toLowerCase();
+    if (!me || !validDeviceId(id) || !areFriends(me, id)) return;
+    removeFriendship(me, id);
+    socketsOf(id).forEach(s => s.emit('fr:gone', { id: me }));
+    console.log(`Friend removed: ${me} -> ${id}`);
+  });
+
+  // ---------- report: ends the chat AND any friendship with that person ----------
+  socket.on('report', data => {
+    const p = socket.partner;
+    if (!p) return;
+    const reason = ['spam', 'harassment', 'underage'].includes(data && data.reason) ? data.reason : 'other';
+    // Keep the last 50 messages of THIS chat for review (never stored otherwise).
+    const log = (socket.chatLog || []).slice(-50).map(e => ({ who: e.m ? 'reporter' : 'stranger', text: e.x }));
+    const line = JSON.stringify({ at: new Date().toISOString(), reason, reporter: socket.deviceId || null, reported: p.deviceId || null, log }) + '\n';
+    fs.appendFile(REPORTS_FILE, line, () => {});
+    console.log(`Report (${reason}) from ${socket.id} about ${p.id}`);
+    endFriendship(socket.deviceId, p.deviceId);
+    endPartnership(socket);
+  });
+
+  // ---------- block: ends the chat, the friendship, and future matching ----------
+  socket.on('block', () => {
+    const p = socket.partner;
+    if (!p) return;
+    if (socket.deviceId && p.deviceId) {
+      blockedSet(socket.deviceId).add(p.deviceId);
+      saveData();
+    }
+    console.log(`Block from ${socket.id} against ${p.id}`);
+    endFriendship(socket.deviceId, p.deviceId);
+    endPartnership(socket);
   });
 
   socket.on('setInterests', data => {
@@ -401,8 +859,9 @@ io.on('connection', socket => {
       matchCountry = ''; identity = ''; lookingFor = 'anyone';
     } else {
       interests = data.interests || [];
-      // Client may pass its own location; prefer that, else use server-detected
-      location = data.location || { country: socket.country, countryCode: socket.countryCode };
+      // Client-declared location is honored ONLY with ALLOW_CLIENT_GEO=1 (test
+      // harness). In production the server-detected country always wins.
+      location = (ALLOW_CLIENT_GEO && data.location) || { country: socket.country, countryCode: socket.countryCode };
       matchCountry = (data.matchCountry || '').toUpperCase().slice(0, 2);
       identity = (data.identity || '').toLowerCase();
       lookingFor = (data.lookingFor || 'anyone').toLowerCase();
@@ -498,6 +957,25 @@ io.on('connection', socket => {
 
   socket.on('chatMessage', data => {
     if (socket.partner) {
+      // Friend-offer counting and the report log (text messages only).
+      if (data && typeof data.text === 'string' && data.text.trim()) {
+        socket.chatMsgs = (socket.chatMsgs || 0) + 1;
+        socket.chatLog = socket.chatLog || [];
+        socket.chatLog.push({ m: 1, x: String(data.text).slice(0, 500) });
+        if (socket.chatLog.length > 50) socket.chatLog = socket.chatLog.slice(-50);
+        const p = socket.partner;
+        p.chatLog = p.chatLog || [];
+        p.chatLog.push({ m: 0, x: String(data.text).slice(0, 500) });
+        if (p.chatLog.length > 50) p.chatLog = p.chatLog.slice(-50);
+        maybeFriendOffer(socket);
+      } else if (data && data.file && data.file.name) {
+        const note = '[file] ' + String(data.file.name).slice(0, 80);
+        socket.chatLog = socket.chatLog || [];
+        socket.chatLog.push({ m: 1, x: note });
+        const p = socket.partner;
+        p.chatLog = p.chatLog || [];
+        p.chatLog.push({ m: 0, x: note });
+      }
       socket.partner.emit('chatMessage', data);
     }
   });
@@ -534,6 +1012,19 @@ io.on('connection', socket => {
       socket.partner.partner = null;
     }
     waitingUsers = waitingUsers.filter(u => u.socket.id !== socket.id);
+
+    // Friends: forget this tab. When the last tab of a device goes away,
+    // cancel anything pending so the other side is never left waiting.
+    if (socket.deviceId) {
+      const set = deviceSockets.get(socket.deviceId);
+      if (set) {
+        set.delete(socket);
+        if (!set.size) {
+          deviceSockets.delete(socket.deviceId);
+          dropInvitesFor(socket.deviceId);
+        }
+      }
+    }
   });
 });
 
