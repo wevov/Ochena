@@ -4,7 +4,7 @@ Talk to one random stranger. Ochena is an anonymous, one-on-one text chat that p
 
 ![Node](https://img.shields.io/badge/node-%3E%3D%2018-green) ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-![Home](screenshots/home-light.png)
+![Home](screenshots/home-light.png) ![Home dark](screenshots/home-dark.png)
 
 ## Features
 
@@ -28,6 +28,8 @@ Talk to one random stranger. Ochena is an anonymous, one-on-one text chat that p
 ![Choose who you meet](screenshots/gate-scope-bd.png) ![A stranger from another country](screenshots/chat-country-pill.png)
 
 ![Friends on the home screen](screenshots/friends-list.png) ![Chatting with a friend](screenshots/friend-chat.png)
+
+![Edit your own message](screenshots/chat-edit-light.png) ![Edited message, with the Edited mark](screenshots/chat-edit-dark.png)
 
 ![A blocked friend](screenshots/friends-blocked.png) ![Friends again after Unblock](screenshots/friends-unblocked.png)
 
