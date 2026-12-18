@@ -813,3 +813,85 @@ html.in-chat .screen-chat { position: fixed; top: 0; left: 0; right: 0; height: 
 .fr-list button.g { background: transparent; color: var(--muted); border: 1px solid var(--line); padding: 4px 8px; }
 .fr-list button.red { background: transparent; color: var(--red); border: 1px solid var(--line); }
 .fr-list input { flex: 1; min-width: 0; font: .8rem var(--font); border: 1px solid var(--green); border-radius: 99px; padding: 4px 10px; color: var(--ink); background: var(--card); }
+
+/* ===== Match by interests: gate row + picker sheet + matched banner (ported byte-exact from the twostrangers.bd design) ===== */
+.it-open { display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 8px; min-height: 46px; padding: 6px 8px 6px 10px; border: 1.5px solid var(--line); border-radius: 12px; background: linear-gradient(100deg, color-mix(in srgb, var(--green) 7%, transparent), transparent 70%); color: var(--ink); font: inherit; cursor: pointer; text-align: left; transition: border-color .15s, background .15s; }
+.it-open:hover { border-color: var(--green); }
+.it-open.on { border-color: var(--green); background: color-mix(in srgb, var(--green) 10%, transparent); }
+.it-ico { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 10px; background: var(--card); box-shadow: 0 1px 4px rgba(0, 60, 40, .12); font-size: 1.05rem; }
+.it-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.it-open-l { font-size: .86rem; font-weight: 700; line-height: 1.2; }
+.it-sum { display: flex; align-items: center; gap: 2px; min-width: 0; font-size: .76rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+.it-open.on .it-sum { font-size: .95rem; }
+.it-emo { flex: none; line-height: 1.2; }
+.it-uni-tag { flex: none; margin-left: 6px; padding: 0 6px; border-radius: 99px; background: var(--card); border: 1px solid var(--line); font-size: .7rem; font-weight: 700; color: var(--green); line-height: 1.5; }
+.it-go { flex: none; padding: 5px 12px; border-radius: 99px; background: var(--green); color: var(--on-green); font-size: .78rem; font-weight: 700; }
+.it-open.on .it-go { background: var(--card); color: var(--green); border: 1.5px solid var(--green); padding: 3.5px 10.5px; }
+@media (max-height: 640px) { .it-open { min-height: 40px; margin-top: 5px; padding-top: 3px; padding-bottom: 3px; } .it-ico { width: 28px; height: 28px; } .scope-opt span { min-height: 40px; } }
+.it-sheet { max-height: 92vh; overflow-y: auto; }
+.it-lead { margin: 0 0 12px; font-size: .86rem; color: var(--muted); }
+.it-sec { margin: 0 0 14px; }
+.it-label { display: block; font-size: .8rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 6px; }
+.it-label small { text-transform: none; letter-spacing: 0; font-weight: 500; }
+.it-label-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.it-count { font-size: .8rem; font-weight: 600; color: var(--muted); }
+.it-count.ok { color: var(--green); }
+.it-pills { display: flex; flex-wrap: wrap; gap: 7px; }
+.it-pill { min-height: 36px; padding: 6px 12px; border: 1.5px solid var(--line); border-radius: 99px; background: var(--card); color: var(--ink); font: inherit; font-size: .84rem; font-weight: 600; cursor: pointer; transition: border-color .15s, background .15s; }
+.it-pill[aria-pressed="true"] { border-color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); color: var(--green); }
+.it-pill { display: inline-flex; align-items: center; gap: 6px; }
+.it-pill-e { font-size: 1.05rem; line-height: 1; }
+.it-pill[aria-pressed="true"]::after { content: "\2713"; font-weight: 800; }
+.it-pill:disabled { opacity: .4; cursor: default; }
+.it-pill:focus-visible, .it-uni-opt:focus-visible, .it-open:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.it-uni-chosen-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.it-uni-chosen { flex: 1; min-width: 0; font-size: .84rem; color: var(--muted); }
+.it-uni-chosen.on { color: var(--ink); font-weight: 600; }
+.it-uni-clear { border: 0; background: none; color: var(--muted); font: inherit; font-size: .8rem; text-decoration: underline; cursor: pointer; padding: 4px; }
+#it-uni-q { width: 100%; box-sizing: border-box; min-height: 42px; padding: 8px 12px; border: 1.5px solid var(--line); border-radius: 12px; background: var(--soft); color: var(--ink); font: inherit; font-size: 16px; }
+#it-uni-q:focus { outline: none; border-color: var(--green); }
+.it-uni-list { display: grid; gap: 2px; margin-top: 6px; border: 1px solid var(--line); border-radius: 12px; padding: 4px; background: var(--card); }
+.it-uni-opt { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: inherit; font-size: .84rem; padding: 8px 10px; border-radius: 8px; cursor: pointer; }
+.it-uni-opt:hover { background: var(--soft); }
+.it-uni-opt b { margin-right: 4px; }
+.it-note { margin: 6px 0 0; font-size: .76rem; color: var(--muted); }
+.it-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+.it-btns .btn-primary { flex: 1; }
+.it-btns .btn-primary:disabled { opacity: .45; }
+/* In the chat: what the two share, and a first question to tap. */
+.msg-it { text-align: center; align-self: center; max-width: 92%; padding: 10px 14px 12px; border-radius: 16px; background: color-mix(in srgb, var(--green) 8%, var(--card)); border: 1px solid color-mix(in srgb, var(--green) 22%, transparent); }
+.msg-it b { display: block; color: var(--green); }
+.it-starter { display: inline-block; margin-top: 6px; padding: 5px 12px; border: 1.5px solid var(--line); border-radius: 99px; background: var(--card); color: var(--ink); font: inherit; font-size: .82rem; cursor: pointer; }
+.it-starter:hover { border-color: var(--green); }
+.it-safe { display: block; margin-top: 4px; font-size: .74rem; color: var(--muted); }
+
+/* ================= friends backup code ("Keep your friends safe") =================
+   The friends sheet carries a backup code: a random 28-character key that
+   restores your friends (device id + names) on a new phone or browser.
+   The look follows the reference sheet: a disclosure row with a small
+   triangle, a dashed code box, a pill Copy button and the "I have a code"
+   restore row at the bottom. */
+.fr-empty { padding: 18px 14px 8px; text-align: center; }
+.fr-empty-t { margin: 0 0 6px; font-weight: 700; font-size: .9rem; }
+.fr-empty-p { margin: 0; color: var(--muted); font-size: .78rem; line-height: 1.5; }
+.bk { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.bk-head { display: block; width: 100%; border: 0; background: none; color: var(--green); font: 700 .8rem var(--font); text-align: left; padding: 2px 0; cursor: pointer; }
+.bk-tri { display: inline-block; width: 1em; margin-right: 4px; transition: transform .15s; }
+.bk-tri::before { content: "\25BE"; }
+.bk-head[aria-expanded="false"] .bk-tri { transform: rotate(-90deg); }
+.bk-body { margin-top: 4px; }
+.bk-lead { margin: 8px 0 10px; color: var(--muted); font-size: .76rem; line-height: 1.5; }
+.bk-code-box { border: 1.5px dashed color-mix(in srgb, var(--green) 55%, transparent); border-radius: 12px; padding: 9px 10px; background: color-mix(in srgb, var(--green) 6%, var(--card)); text-align: center; }
+.bk-code-box code { font: 700 .8rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; letter-spacing: .04em; color: var(--green); overflow-wrap: anywhere; }
+.bk-copy { margin-top: 10px; padding: 8px 18px; min-height: 0; border-radius: 99px; background: var(--green); color: var(--on-green); font-weight: 700; font-size: .78rem; }
+.bk-copy:hover:not(:disabled) { background: var(--green-2); }
+.bk-copy:disabled { opacity: .4; cursor: not-allowed; }
+.bk-warn { margin: 8px 0 0; color: var(--red); font-size: .72rem; line-height: 1.45; }
+.bk-restore { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.bk-label { display: block; font-weight: 700; font-size: .8rem; margin-bottom: 8px; }
+.bk-row { display: flex; gap: 8px; align-items: stretch; }
+.bk-row input { flex: 1; min-width: 0; box-sizing: border-box; min-height: 42px; padding: 8px 12px; border: 1.5px solid var(--line); border-radius: 12px; background: var(--soft); color: var(--ink); font: 600 16px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+.bk-row input:focus { outline: none; border-color: var(--green); }
+.bk-use { flex: none; padding: 8px 16px; min-height: 0; border-radius: 99px; background: var(--green); color: var(--on-green); font-weight: 700; font-size: .78rem; }
+.bk-use:hover:not(:disabled) { background: var(--green-2); }
+.bk-err { margin: 8px 0 0; color: var(--red); font-size: .74rem; line-height: 1.45; }

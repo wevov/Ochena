@@ -39,6 +39,7 @@
 
 const express = require('express');
 const fetch = require('node-fetch');
+const crypto = require('crypto');   // friends backup-code generation
 const path = require('path');
 const app = express();
 const http = require('http').createServer(app);
@@ -180,6 +181,46 @@ function isBlocked(a, b) {
   return !!(s && s.has(b));
 }
 
+/* ------------------------------------------------------------------
+ * Friends backup code ("Keep your friends safe").
+ * Friends live in the browser's localStorage; a backup code is the way
+ * to carry them to a new phone or browser. The code is a random
+ * 28-character key; the vault it opens holds the device id, the
+ * friends list and the blocked list (with the nicknames this person
+ * gave them). Whoever holds the code can restore that identity — that
+ * is the whole point, so clients warn never to share it. Vaults that
+ * nobody syncs for 120 days are dropped.
+ * ------------------------------------------------------------------ */
+const vaults = new Map();     // normalized code -> { uid, fr, bl, at }
+const VAULT_TTL = 120 * 24 * 3600 * 1000;
+const VAULT_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';  // no I L O 0 1
+const VAULT_RE = /^[A-Z0-9]{28}$/;
+
+function normVaultCode(c) { return String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+
+function newVaultCode() {
+  let code;
+  do {
+    const b = crypto.randomBytes(28);
+    code = Array.from(b, x => VAULT_ALPHABET[x % VAULT_ALPHABET.length]).join('');
+  } while (vaults.has(code));
+  return code;
+}
+
+/* One vault list entry: a 12-hex friend id plus the nickname (max 20,
+ * no control chars or tags) and when they were added. */
+function cleanVaultList(a) {
+  if (!Array.isArray(a)) return [];
+  const out = [];
+  for (const x of a.slice(0, 20)) {
+    const id = String(x && x.id || '').toLowerCase();
+    if (!validDeviceId(id)) continue;
+    const n = String(x && x.n || '').replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 20);
+    out.push({ id: id, n: n || 'Friend', at: Number(x && x.at) || 0 });
+  }
+  return out;
+}
+
 function loadData() {
   try {
     const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
@@ -207,7 +248,17 @@ function loadData() {
         if (clean.length) histPairs.set(k, clean);
       }
     }
-    console.log(`Loaded ${friendPairs.size} friendships, ${blockLists.size} block lists, ${histPairs.size} friend histories from data.json`);
+    if (Array.isArray(raw.vaults)) {
+      const now = Date.now();
+      raw.vaults.forEach(v => {
+        const code = normVaultCode(v && v.code);
+        const uid = String(v && v.uid || '').toLowerCase();
+        if (VAULT_RE.test(code) && validDeviceId(uid) && now - (Number(v.at) || 0) < VAULT_TTL) {
+          vaults.set(code, { uid: uid, fr: cleanVaultList(v.fr), bl: cleanVaultList(v.bl), at: Number(v.at) || now });
+        }
+      });
+    }
+    console.log(`Loaded ${friendPairs.size} friendships, ${blockLists.size} block lists, ${histPairs.size} friend histories, ${vaults.size} backup vaults from data.json`);
   } catch (e) {
     /* first boot: no data yet */
   }
@@ -223,6 +274,10 @@ function saveData() {
     };
     for (const [k, s] of blockLists.entries()) data.blocks[k] = Array.from(s);
     for (const [k, arr] of histPairs.entries()) if (arr.length) data.hist[k] = arr;
+    if (vaults.size) {
+      data.vaults = [];
+      for (const [code, v] of vaults.entries()) data.vaults.push({ code: code, uid: v.uid, fr: v.fr, bl: v.bl, at: v.at });
+    }
     try { fs.writeFileSync(DATA_FILE, JSON.stringify(data)); } catch (e) { console.warn('data.json write failed:', e.message); }
   }, 150);
 }
@@ -235,12 +290,21 @@ setInterval(() => {
   for (const [k, at] of friendPairs.entries()) {
     if (now - at > FR_PAIR_TTL) { friendPairs.delete(k); histPairs.delete(k); changed = true; }
   }
+  for (const [code, v] of vaults.entries()) {
+    if (now - v.at > VAULT_TTL) { vaults.delete(code); changed = true; }
+  }
   if (changed) saveData();
 }, 3600 * 1000).unref();
 
 function registerDevice(socket, id) {
   id = String(id || '').toLowerCase();
   if (!validDeviceId(id)) return;
+  // Restoring a friends backup code switches this tab to another device id:
+  // leave the old id's socket set first so statuses follow the new id.
+  if (socket.deviceId && socket.deviceId !== id) {
+    const old = deviceSockets.get(socket.deviceId);
+    if (old) { old.delete(socket); if (!old.size) deviceSockets.delete(socket.deviceId); }
+  }
   socket.deviceId = id;
   let set = deviceSockets.get(id);
   if (!set) { set = new Set(); deviceSockets.set(id, set); }
@@ -413,6 +477,60 @@ app.get('/api/online-count', (req, res) => {
   res.json({ online: onlineUsers });
 });
 
+// ------------------------------------------------------------------
+// Friends backup code: vault sync + restore (REST, no socket needed).
+//   POST /api/friends/backup   { uid, fr, bl, code? }  -> { ok, code }
+//   POST /api/friends/restore { code }                 -> { ok, uid, fr, bl }
+// The vault holds only what the browser already keeps: the device id,
+// the friends and the blocked friends with their nicknames. Requests
+// are rate-limited per IP; a wrong code just answers 404 (the keyspace
+// is 28 characters, guessing is hopeless).
+// ------------------------------------------------------------------
+function clientIpOf(req) {
+  let ip = req.headers['x-forwarded-for'] || req.headers['x-real-ip'] ||
+           (req.socket && req.socket.remoteAddress) || '';
+  if (String(ip).includes(',')) ip = String(ip).split(',')[0].trim();
+  return normalizeIP(ip);
+}
+
+app.use('/api/friends', express.json({ limit: '16kb' }));
+
+const apiHits = new Map();   // key -> [timestamps] for the small per-IP limiter
+function overRate(key, max, windowMs) {
+  const now = Date.now();
+  const hits = (apiHits.get(key) || []).filter(t => now - t < windowMs);
+  apiHits.set(key, hits);
+  if (hits.length >= max) return true;
+  hits.push(now);
+  apiHits.set(key, hits);
+  return false;
+}
+
+app.post('/api/friends/backup', (req, res) => {
+  if (overRate('bk:' + clientIpOf(req), 120, 10 * 60000)) return res.status(429).json({ ok: false, error: 'rate' });
+  const b = req.body || {};
+  const uid = String(b.uid || '').toLowerCase();
+  if (!validDeviceId(uid)) return res.status(400).json({ ok: false, error: 'uid' });
+  let code = normVaultCode(b.code);
+  if (!VAULT_RE.test(code)) code = '';
+  if (!code) code = newVaultCode();
+  vaults.set(code, { uid: uid, fr: cleanVaultList(b.fr), bl: cleanVaultList(b.bl), at: Date.now() });
+  saveData();
+  res.set('Cache-Control', 'no-store');
+  res.json({ ok: true, code: code });
+});
+
+app.post('/api/friends/restore', (req, res) => {
+  if (overRate('rs:' + clientIpOf(req), 20, 10 * 60000)) return res.status(429).json({ ok: false, error: 'rate' });
+  const code = normVaultCode((req.body || {}).code);
+  const v = VAULT_RE.test(code) ? vaults.get(code) : null;
+  if (!v) return res.status(404).json({ ok: false, error: 'notfound' });
+  v.at = Date.now();   // actively used vaults stay alive
+  saveData();
+  res.set('Cache-Control', 'no-store');
+  res.json({ ok: true, uid: v.uid, fr: v.fr, bl: v.bl });
+});
+
 function normalizeIP(ip) {
   if (!ip) return '';
   if (ip.startsWith('::ffff:')) ip = ip.replace('::ffff:', '');
@@ -581,14 +699,41 @@ async function detectCountry(socket) {
   tryMatchForWaiting(socket);
 }
 
-// Find a partner: prefer same country + shared interest, then any shared interest.
+// Find a partner for any combination of picks (interests and/or a campus):
+// best fit first, plain users match anyone open — as usual.
+// ---- match by interests (the gate picker): id + university validation ----
+// The gate picker sends it: [interest ids 1..21] — any number, zero to all
+// (same list as the client). Legacy/bot clients may send interests: strings.
+function normInterests(data) {
+  let it = [];
+  if (data && Array.isArray(data.it)) {
+    const ids = Array.from(new Set(data.it.map(Number)));
+    it = ids.filter(n => Number.isInteger(n) && n >= 1 && n <= 21).slice(0, 21);
+  } else if (data && Array.isArray(data.interests)) {
+    it = data.interests
+      .filter(x => typeof x === 'string' || Number.isInteger(x))
+      .map(String)
+      .filter(x => x.length > 0 && x.length <= 24)
+      .slice(0, 21);
+  }
+  return it;
+}
+// University code: short lowercase slug. Only ever compared for equality (and
+// shown to both sides only when both picked the same one), so the client's
+// pick list defines the meaning; any slug is accepted but never echoed alone.
+function validUni(un) {
+  const u = String(un || '').toLowerCase();
+  return /^[a-z]{2,10}$/.test(u) ? u : '';
+}
+
+
 // New optional filters (only applied when the user supplied them):
 //   matchCountry — only match with partners from this country code (e.g. "BD" for the
 //                  "Only Bangladesh" scope on the gate screen, "" for Worldwide)
 //   identity     — this user's identity (male/female/couple/nonbinary)
 //   lookingFor   — what this user wants to meet ('anyone' or a specific identity)
 function findMatchingUser(socket, interests, location, filters = {}) {
-  const { matchCountry, identity, lookingFor } = filters;
+  const { matchCountry, identity, lookingFor, university } = filters;
 
   // Filter predicate combining all user-supplied filters
   // Checks BOTH directions:
@@ -618,35 +763,47 @@ function findMatchingUser(socket, interests, location, filters = {}) {
     // Candidate wants a specific identity?
     if (u.socket && u.socket.lookingFor && u.socket.lookingFor !== 'anyone'
         && socket.identity && socket.identity !== u.socket.lookingFor) return false;
-    // Candidate's identity vs my lookingFor preference (already checked above, but keep for clarity)
     return true;
   };
 
-  // 1) Best: same country + shared interest + passes filters (live geo values)
-  let partnerIndex = waitingUsers.findIndex(
-    u => passesUserFilters(u) &&
-         u.socket.country === socket.country &&
-         u.interests.some(i => interests.includes(i))
-  );
-  // 2) Same shared interest + passes filters (any country)
-  if (partnerIndex === -1) {
-    partnerIndex = waitingUsers.findIndex(
-      u => passesUserFilters(u) &&
-           u.interests.some(i => interests.includes(i))
-    );
-  }
-  // 3) If user has a country/identity filter, fall back to anyone who passes
-  //    those filters (no shared-interest requirement). Skip this fallback when
-  //    no filters are set so empty-interest random matching keeps working.
-  if (partnerIndex === -1 && (matchCountry || (lookingFor && lookingFor !== 'anyone') || identity)) {
-    partnerIndex = waitingUsers.findIndex(u => passesUserFilters(u));
-  }
-  // 4) Last resort: any waiting user. Still passes BOTH users' filters — a
-  //    worldwide user must not be handed to a "Only Bangladesh" waiter outside
-  //    Bangladesh, and vice versa. (Interests are empty in this tier by definition.)
-  if (partnerIndex === -1 && (!interests || interests.length === 0)
-      && !matchCountry && (!lookingFor || lookingFor === 'anyone') && !identity) {
-    partnerIndex = waitingUsers.findIndex(u => passesUserFilters(u));
+  // A waiting user who may be matched WITHOUT satisfying the picks: someone
+  // who picked nothing at all, or a picker whose 8-second window already
+  // expired (relaxed by the sweep below). Keeps the picker promise: "we look
+  // for someone who fits your picks; if nobody does within a few seconds, you
+  // meet anyone" — while a still-hopeful picker is left alone. A picker who
+  // chose only a campus waits for that campus the same way.
+  const openToAnyone = (u) => (!(u.interests && u.interests.length) && !u.university) || !!u.relaxed;
+  const shared = (u) => (u.interests || []).some(i => interests.includes(i));
+  const sameUni = (u) => !!(university && (u.university || u.socket.university) === university);
+  const sameCountry = (u) => u.socket.country === socket.country;
+
+  let partnerIndex = -1;
+  if ((interests && interests.length) || university) {
+    // Some picks were made — interests, a campus, or both. Try the tiers,
+    // best fit first: both picks + same country, then drop the bonuses one at
+    // a time, down to either one shared interest or just the same campus.
+    // Every tier satisfies BOTH sides at once: a shared interest satisfies
+    // whoever picked interests, the same university satisfies whoever picked
+    // a campus — so nobody is handed a partner who ignores what they chose.
+    const tiers = [
+      u => passesUserFilters(u) && shared(u) && sameUni(u) && sameCountry(u),
+      u => passesUserFilters(u) && shared(u) && sameUni(u),
+      u => passesUserFilters(u) && shared(u) && sameCountry(u),
+      u => passesUserFilters(u) && sameUni(u) && sameCountry(u),
+      u => passesUserFilters(u) && shared(u),
+      u => passesUserFilters(u) && sameUni(u)
+    ];
+    for (const tier of tiers) {
+      partnerIndex = waitingUsers.findIndex(tier);
+      if (partnerIndex !== -1) break;
+    }
+    // No partner who fits the picks yet: WAIT (the promise is a real try), do
+    // not grab a non-matching stranger instantly. The relax sweep below opens
+    // this user to anyone after the window expires.
+  } else {
+    // No picks at all: continue as usual. Candidates must pass both-way
+    // filters AND be open to a pick-less match (see openToAnyone).
+    partnerIndex = waitingUsers.findIndex(u => passesUserFilters(u) && openToAnyone(u));
   }
   return partnerIndex;
 }
@@ -682,12 +839,18 @@ function createMatch(user1, user2) {
   // "you" tells each side its own country, so the header pill only shows the
   // stranger's flag when the two people are in DIFFERENT countries (same as
   // twostrangers.bd).
+  // Shared picks are announced to both: only interests BOTH picked, and the
+  // university only when BOTH chose the same one (never one side's alone).
+  const sharedUni = (user1.university && user2.university &&
+    user1.university === user2.university) ? user1.university : null;
+
   user1.socket.emit('partner', {
     id: user2.socket.id,
     country: user2.socket.country || user2.country || 'Unknown',
     countryCode: user2.socket.countryCode || user2.countryCode || 'UN',
     you: { country: user1.socket.country || user1.country || 'Unknown', countryCode: user1.socket.countryCode || user1.countryCode || 'UN' },
     interests: (user2.interests || []).filter(i => (user1.interests || []).includes(i)),
+    uni: sharedUni,
     friend: friendPair ? user2.socket.deviceId : null
   });
 
@@ -697,6 +860,7 @@ function createMatch(user1, user2) {
     countryCode: user1.socket.countryCode || user1.countryCode || 'UN',
     you: { country: user2.socket.country || user2.country || 'Unknown', countryCode: user2.socket.countryCode || user2.countryCode || 'UN' },
     interests: (user1.interests || []).filter(i => (user2.interests || []).includes(i)),
+    uni: sharedUni,
     friend: friendPair ? user1.socket.deviceId : null
   });
 
@@ -716,7 +880,10 @@ function tryMatchForWaiting(socket) {
   const filters = {
     matchCountry: socket.matchCountry || '',
     identity: socket.identity || '',
-    lookingFor: socket.lookingFor || 'anyone'
+    lookingFor: socket.lookingFor || 'anyone',
+    // without this, a campus-only waiter would retry as a plain user and
+    // grab anyone the moment their country resolves — breaking the campus try
+    university: socket.university || ''
   };
   const partnerIndex = findMatchingUser(
     socket,
@@ -729,6 +896,52 @@ function tryMatchForWaiting(socket) {
     createMatch(user, waitingUsers[partnerIndex]);
   }
 }
+
+// ------------------------------------------------------------------
+// Match by interests: the relax sweep
+// The picker promises "we look for someone who fits your picks; if nobody
+// does within a few seconds, you meet anyone". A picker (interests and/or a
+// campus) is held out of pick-less matches for that window; after it expires
+// the sweep marks them relaxed (open to anyone) and pairs relaxed waiters
+// with any other waiter who is open to a pick-less match (nothing picked, or
+// relaxed).
+// ------------------------------------------------------------------
+const RELAX_AFTER_MS = 8000;
+const SWEEP_MS = 2000;
+setInterval(() => {
+  try {
+    const now = Date.now();
+    waitingUsers.forEach(u => {
+      if (!u.relaxed && ((u.interests && u.interests.length) || u.university) &&
+          now - (u.queuedAt || 0) > RELAX_AFTER_MS) {
+        u.relaxed = true;
+        console.log(`User ${u.socket.id} (picks: it=${(u.interests || []).join(',') || '-'}, un=${u.university || '-'}) relaxed to anyone after ${Math.round((now - u.queuedAt) / 1000)}s`);
+      }
+    });
+    // Oldest first: relaxed waiters pair with open-to-anyone waiters.
+    for (let i = 0; i < waitingUsers.length; i++) {
+      const a = waitingUsers[i];
+      if (!a.relaxed) continue;
+      for (let j = i + 1; j < waitingUsers.length; j++) {
+        const b = waitingUsers[j];
+        if (!(b.relaxed || (!(b.interests && b.interests.length) && !b.university))) continue; // b still wants their picks honored
+        // both-way filter compatibility (blocks, scope, identity prefs)
+        const sa = a.socket, sb = b.socket;
+        if (!sa || !sb || sa.id === sb.id) continue;
+        if (sa.deviceId && sb.deviceId &&
+            (isBlocked(sa.deviceId, sb.deviceId) || isBlocked(sb.deviceId, sa.deviceId))) continue;
+        if (sa.matchCountry && (sb.countryCode || 'UN') !== sa.matchCountry) continue;
+        if (sb.matchCountry && (sa.countryCode || 'UN') !== sb.matchCountry) continue;
+        if (sa.lookingFor && sa.lookingFor !== 'anyone' && b.identity && b.identity !== sa.lookingFor) continue;
+        if (sb.lookingFor && sb.lookingFor !== 'anyone' && a.identity && a.identity !== sb.lookingFor) continue;
+        if (a.identity && sb.lookingFor && sb.lookingFor !== 'anyone' && a.identity !== sb.lookingFor) continue;
+        if (b.identity && sa.lookingFor && sa.lookingFor !== 'anyone' && b.identity !== sa.lookingFor) continue;
+        createMatch(a, b);
+        break; // a is now matched (and both are out of the queue)
+      }
+    }
+  } catch (e) { console.warn('interests relax sweep error:', e.message); }
+}, SWEEP_MS);
 
 // ------------------------------------------------------------------
 // Socket.IO connection lifecycle
@@ -953,7 +1166,9 @@ io.on('connection', socket => {
       location = { country: socket.country, countryCode: socket.countryCode };
       matchCountry = ''; identity = ''; lookingFor = 'anyone';
     } else {
-      interests = data.interests || [];
+      // The interests picker sends it: [ids] + un: code; older/other clients
+      // send interests: [...]. Both are normalized here.
+      interests = (Array.isArray(data.it) && data.it.length) ? normInterests(data) : (data.interests || []);
       // Client-declared location is honored ONLY with ALLOW_CLIENT_GEO=1 (test
       // harness). In production the server-detected country always wins.
       location = (ALLOW_CLIENT_GEO && data.location) || { country: socket.country, countryCode: socket.countryCode };
@@ -963,6 +1178,7 @@ io.on('connection', socket => {
     }
 
     socket.interests = interests;
+    socket.university = validUni(data && data.un);
     socket.matchCountry = matchCountry;
     socket.identity = identity;
     socket.lookingFor = lookingFor;
@@ -977,12 +1193,15 @@ io.on('connection', socket => {
       socket,
       country: socket.country,
       interests,
+      university: socket.university,
       countryCode: socket.countryCode,
       identity,
-      lookingFor
+      lookingFor,
+      queuedAt: Date.now(),
+      relaxed: false
     };
 
-    const partnerIndex = findMatchingUser(socket, interests, location, { matchCountry, identity, lookingFor });
+    const partnerIndex = findMatchingUser(socket, interests, location, { matchCountry, identity, lookingFor, university: socket.university });
 
     if (partnerIndex !== -1) {
       const partner = waitingUsers[partnerIndex];
@@ -1008,7 +1227,14 @@ io.on('connection', socket => {
       if (typeof data.matchCountry === 'string') socket.matchCountry = data.matchCountry.toUpperCase().slice(0, 2);
       if (typeof data.identity === 'string')     socket.identity = data.identity.toLowerCase();
       if (typeof data.lookingFor === 'string')   socket.lookingFor = data.lookingFor.toLowerCase() || 'anyone';
-      console.log(`User ${socket.id} filters updated: match=${socket.matchCountry || '-'}, identity=${socket.identity || '-'}, lookingFor=${socket.lookingFor}`);
+      // The interests picker rides along on every search (scope + picks).
+      // The payload always mirrors the picker's CURRENT state: it is present
+      // when picks are on and absent when off — so absence clears both.
+      if (Array.isArray(data.it) || Array.isArray(data.interests)) socket.interests = normInterests(data);
+      else socket.interests = [];
+      if (data.un !== undefined) socket.university = validUni(data.un);
+      else socket.university = '';
+      console.log(`User ${socket.id} filters updated: match=${socket.matchCountry || '-'}, identity=${socket.identity || '-'}, lookingFor=${socket.lookingFor}, interests=${(socket.interests || []).join(',') || '-'}, uni=${socket.university || '-'}`);
     }
 
     if (socket.partner) {
@@ -1025,7 +1251,7 @@ io.on('connection', socket => {
     const identity = socket.identity || '';
     const lookingFor = socket.lookingFor || 'anyone';
 
-    const partnerIndex = findMatchingUser(socket, interests, location, { matchCountry, identity, lookingFor });
+    const partnerIndex = findMatchingUser(socket, interests, location, { matchCountry, identity, lookingFor, university: socket.university });
 
     if (partnerIndex !== -1) {
       const partner = waitingUsers[partnerIndex];
@@ -1033,13 +1259,16 @@ io.on('connection', socket => {
         socket,
         country: socket.country,
         interests,
+        university: socket.university,
         countryCode: socket.countryCode,
         identity,
-        lookingFor
+        lookingFor,
+        queuedAt: Date.now(),
+        relaxed: false
       };
       createMatch(user, partner);
     } else {
-      waitingUsers.push({ socket, country: socket.country, interests, countryCode: socket.countryCode, identity, lookingFor });
+      waitingUsers.push({ socket, country: socket.country, interests, university: socket.university, countryCode: socket.countryCode, identity, lookingFor, queuedAt: Date.now(), relaxed: false });
       socket.emit('searching');
     }
   });

@@ -27,7 +27,7 @@
   <link rel="icon" href="favicon.ico" sizes="32x32">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
-  <link rel="stylesheet" href="assets/css/style71de.css?v=39">
+  <link rel="stylesheet" href="assets/css/style71de.css?v=41">
 </head>
 <body>
 
@@ -142,6 +142,7 @@
             <label class="scope-opt"><input type="radio" name="scope" value="all" checked><span><i aria-hidden="true">🌍</i> Worldwide</span></label>
             <label class="scope-opt"><input type="radio" name="scope" value="bd"><span><i aria-hidden="true">🇧🇩</i> Only Bangladesh</span></label>
           </div>
+          <button type="button" class="it-open" id="it-open" aria-haspopup="dialog"><span class="it-ico" aria-hidden="true">✨</span><span class="it-txt"><b class="it-open-l">Match by interests</b><span class="it-sum" id="it-sum">Meet people who like what you like</span></span><span class="it-go" id="it-go">Add</span></button>
         </fieldset>
         <label class="check card"><input type="checkbox" id="chk-agree" required>
           <span>I am <b>18 or older</b> and agree to the rules, <a href="terms.html" target="_blank" rel="noopener">Terms</a> and <a href="privacy.html" target="_blank" rel="noopener">Privacy Policy</a>.</span></label>
@@ -223,14 +224,62 @@
   </dialog>
 
   <!-- Friends sheet: who is online, rename, remove, invite to chat,
-       plus the blocked friends you can bring back with one tap -->
+       the blocked friends you can bring back with one tap, and the backup
+       code that carries your friends to a new phone or browser -->
   <dialog id="dlg-friends" class="fr-sheet" aria-labelledby="friends-title">
     <div class="grab" aria-hidden="true"></div>
     <h2 id="friends-title">Your friends <span id="friends-n"></span></h2>
+    <div class="fr-empty" id="fr-empty" hidden>
+      <p class="fr-empty-t">No friends yet.</p>
+      <p class="fr-empty-p">Start a chat. When you and the stranger have both sent 10 messages, you can ask to stay in touch. If they say yes too, they show up here and you can chat again later.</p>
+    </div>
     <ul class="fr-list" id="fr-list"></ul>
     <h3 class="fr-blocked-title" id="fr-blocked-title" hidden>Blocked</h3>
     <ul class="fr-list fr-blocked" id="fr-blocked" hidden></ul>
     <p class="fr-hint">Strangers you both chose to keep. The names you give them stay on this phone.</p>
+    <div class="bk">
+      <button type="button" class="bk-head" id="bk-head" aria-expanded="true" aria-controls="bk-body"><i class="bk-tri" aria-hidden="true"></i>Keep your friends safe: backup code</button>
+      <div class="bk-body" id="bk-body">
+        <p class="bk-lead">Save this code somewhere private (notes, a message to yourself). On a new phone, another browser, or after clearing this browser, tap &ldquo;I have a code&rdquo; below and type it to get your friends back.</p>
+        <div class="bk-code-box"><code id="bk-code"></code></div>
+        <button type="button" class="btn bk-copy" id="bk-copy">Copy code</button>
+        <p class="bk-warn">Do not share it. Anyone with this code can see and chat with your friends.</p>
+      </div>
+    </div>
+    <div class="bk-restore">
+      <label class="bk-label" for="bk-in">I have a code</label>
+      <div class="bk-row">
+        <input id="bk-in" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="34" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" aria-label="Backup code">
+        <button type="button" class="btn bk-use" id="bk-use">Use code</button>
+      </div>
+      <p class="bk-err" id="bk-err" role="alert" hidden></p>
+    </div>
+    <button type="button" class="btn btn-ghost fr-close" data-close>Close</button>
+  </dialog>
+
+  <!-- Match by interests: optional picker sheet. Pick any number of interests
+       (one, many or none) and an optional university — campus only, interests
+       only, both or neither all work. The matchmaker first looks for someone
+       who fits the picks; without picks you keep meeting anyone, as usual. -->
+  <dialog id="dlg-it" class="fr-sheet it-sheet" aria-labelledby="it-title">
+    <div class="grab" aria-hidden="true"></div>
+    <h2 id="it-title">Match by interests</h2>
+    <p class="it-lead">Pick one, a few or none — interests, your campus, or both. We look for someone who fits them. If nobody does within a few seconds, you meet anyone.</p>
+    <div class="it-sec">
+      <label for="it-uni-q" class="it-label">University <small>(optional)</small></label>
+      <div class="it-uni-chosen-row"><span class="it-uni-chosen" id="it-uni-chosen"></span><button type="button" class="it-uni-clear" id="it-uni-clear">Clear</button></div>
+      <input id="it-uni-q" type="search" autocomplete="off" spellcheck="false" placeholder="Search: NSU, BUET, Dhaka..." maxlength="40">
+      <div class="it-uni-list" id="it-uni-list" hidden></div>
+      <p class="it-note">Your university is shown only to someone from the same one.</p>
+    </div>
+    <div class="it-sec">
+      <div class="it-label-row"><span class="it-label">Interests</span><span class="it-count" id="it-count" aria-live="polite"></span></div>
+      <div class="it-pills" id="it-pills"></div>
+    </div>
+    <div class="it-btns">
+      <button type="button" class="btn btn-ghost" id="it-off" hidden>Turn off</button>
+      <button type="button" class="btn btn-primary" id="it-save" disabled>Use these interests</button>
+    </div>
     <button type="button" class="btn btn-ghost fr-close" data-close>Close</button>
   </dialog>
 
@@ -264,7 +313,8 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="assets/js/chat.js?v=8"></script>
+  <script src="assets/js/interests.js?v=2"></script>
+  <script src="assets/js/chat.js?v=11"></script>
 </body>
 
 </html>

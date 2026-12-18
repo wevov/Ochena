@@ -101,6 +101,10 @@
       banner("connected");
       setState("connected");
       showPeer(d && d.countryCode, d && d.you && d.you.countryCode, !chatFriendId);
+      // Match by interests: "Matched! You both like: ..." under the first
+      // line, with one tappable first question. Only what BOTH picked is
+      // shown, never the stranger's other picks (same as the reference).
+      if (!chatFriendId) showShared(d && d.interests, d && d.uni);
       sound("match");
     });
 
@@ -439,8 +443,28 @@
     box.className = "searching";
     box.innerHTML = '<div class="logo" aria-hidden="true"><span class="dot dot-a"></span><span class="dot dot-b"></span></div>';
     var p = document.createElement("p");
-    p.textContent = scope === "bd" ? "Looking for someone in Bangladesh to chat with..." : "Looking for someone to chat with...";
+    var pick = window.OInterests ? OInterests.pick() : null;
+    if (pick) {
+      var nm = OInterests.labels();
+      if (nm.length) {
+        p.textContent = "Looking for someone who likes " + nm.slice(0, 2).join(", ") + (nm.length > 2 ? " and more" : "") + (pick.un ? " or goes to your campus" : "") + "...";
+      } else {
+        p.textContent = "Looking for someone from your campus...";
+      }
+    } else {
+      p.textContent = scope === "bd" ? "Looking for someone in Bangladesh to chat with..." : "Looking for someone to chat with...";
+    }
     box.appendChild(p);
+    // After a few seconds with nobody sharing the interests, the server relaxes
+    // the search to anyone: say so, exactly like the reference site.
+    if (pick) {
+      var myGen = gen;
+      setTimeout(function () {
+        if (myGen === gen && state === "searching" && p.isConnected) {
+          p.textContent = "No exact match yet, matching randomly...";
+        }
+      }, 8000);
+    }
     var cancel = document.createElement("button");
     cancel.type = "button";
     cancel.className = "btn btn-ghost";
@@ -448,6 +472,46 @@
     cancel.addEventListener("click", goHome);
     box.appendChild(cancel);
     messagesEl.appendChild(box);
+  }
+
+  /* Match by interests: "Matched! ..." under the first line, and one first
+     question to tap. Only what both picked is shown, never the stranger's
+     other picks. A same-campus match also gets a safety note. Campus-only
+     matches (no shared interests) show "Matched! Same campus (NSU)". */
+  function showShared(sh, su) {
+    if (!window.OInterests) return;
+    var hasSh = Array.isArray(sh) && sh.length;
+    if (!hasSh && !su) return;
+    var text = OInterests.matchText(sh || [], su);
+    if (!text) return;
+    var line = document.createElement("div");
+    line.className = "msg msg-system msg-it";
+    var b = document.createElement("b");
+    b.textContent = text;
+    line.appendChild(b);
+    var q = OInterests.starter(sh);
+    if (q) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "it-starter";
+      btn.textContent = "Try: " + q;
+      btn.addEventListener("click", function () {
+        if (state !== "connected") return;
+        input.value = q;
+        autoGrow();
+        sendBtn.disabled = state !== "connected" || !input.value.trim();
+        input.focus();
+        btn.remove();
+      });
+      line.appendChild(btn);
+    }
+    if (su) {
+      var safe = document.createElement("span");
+      safe.className = "it-safe";
+      safe.textContent = "Same campus: keep your department, hall and name to yourself until you trust them.";
+      line.appendChild(safe);
+    }
+    appendBubble(line);
   }
 
   /* ================= states ================= */
@@ -515,10 +579,17 @@
       paintScope();
     });
   });
-  // The matchmaking filter sent with every newMatch: matchCountry "BD" = only Bangladesh,
-  // "" = anyone worldwide. Sent on every search, so switching the scope also applies to
-  // the next stranger in the same session, and again after a reconnect.
-  function matchPayload() { return { matchCountry: scope === "bd" ? "BD" : "" }; }
+  // The matchmaking filters sent with every search: matchCountry "BD" = only
+  // Bangladesh, "" = anyone worldwide. When match-by-interests is turned on, the
+  // pick (any number of interest ids and an optional university) rides along;
+  // the server then prefers someone who fits them. Without picks you meet
+  // anyone, as usual.
+  function matchPayload() {
+    var p = { matchCountry: scope === "bd" ? "BD" : "" };
+    var pick = window.OInterests ? OInterests.pick() : null;
+    if (pick) { p.it = pick.it; if (pick.un) p.un = pick.un; }
+    return p;
+  }
   paintScope();
 
   function setState(next, opts) {
@@ -1474,7 +1545,7 @@
     try { l = JSON.parse(localStorage.getItem(FR_KEY) || "[]"); } catch (e) { l = []; }
     return Array.isArray(l) ? l.filter(function (f) { return f && /^[0-9a-f]{12}$/.test(String(f.id)); }) : [];
   }
-  function frPut(l) { try { localStorage.setItem(FR_KEY, JSON.stringify(l.slice(0, 20))); } catch (e) { /* private mode */ } }
+  function frPut(l) { try { localStorage.setItem(FR_KEY, JSON.stringify(l.slice(0, 20))); } catch (e) { /* private mode */ } bkSync(); }
   function frGet(id) { return frAll().filter(function (f) { return f.id === id; })[0] || null; }
   function frNameOf(id) { var f = frGet(id); return f ? f.n : "Your friend"; }
   function frClean(n) { return String(n || "").replace(/[\u0000-\u001f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 20); }
@@ -1496,6 +1567,7 @@
     var f = { id: id, n: "Friend " + (l.length + 1), at: Date.now() };
     l.push(f);
     frPut(l);
+    if (!bkCode()) bkEnsure();   // first friend: make a backup code right away
     return f;
   }
 
@@ -1507,7 +1579,7 @@
     try { l = JSON.parse(localStorage.getItem(FR_BLOCKED_KEY) || "[]"); } catch (e) { l = []; }
     return Array.isArray(l) ? l.filter(function (f) { return f && /^[0-9a-f]{12}$/.test(String(f.id)); }) : [];
   }
-  function frBlockedPut(l) { try { localStorage.setItem(FR_BLOCKED_KEY, JSON.stringify(l.slice(0, 20))); } catch (e) { /* private mode */ } }
+  function frBlockedPut(l) { try { localStorage.setItem(FR_BLOCKED_KEY, JSON.stringify(l.slice(0, 20))); } catch (e) { /* private mode */ } bkSync(); }
   function frBlockedGet(id) { return frBlockedAll().filter(function (f) { return f.id === id; })[0] || null; }
   function frMoveToBlocked(id) {
     var f = frGet(id);
@@ -1534,6 +1606,173 @@
   function frSendList() {
     if (socket && socket.connected) socket.emit("fr:list", { ids: frAll().map(function (f) { return f.id; }) });
   }
+
+  /* ================= friends backup code =================
+     Friends live in this browser (oc_device + oc_friends + oc_blocked).
+     The backup code carries them to a new phone or browser: it is a random
+     28-character key; the server keeps a small vault (our device id, our
+     friends and blocked friends with their nicknames) synced from here.
+     Whoever holds the code can restore that identity — never share it. */
+  var BK_KEY = "oc_backup";
+  var bkTimer = 0;
+  var bkBusy = false;       // a restore POST is in flight
+
+  function bkNorm(c) { return String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, ""); }
+  function bkDashed(c) {
+    c = bkNorm(c);
+    var out = "";
+    for (var i = 0; i < c.length; i++) { if (i && i % 4 === 0) out += "-"; out += c.charAt(i); }
+    return out;
+  }
+  function bkCode() {
+    var c = "";
+    try { c = bkNorm(localStorage.getItem(BK_KEY)); } catch (e) { /* ignore */ }
+    return /^[A-Z0-9]{28}$/.test(c) ? c : "";
+  }
+  function bkSave(c) { try { localStorage.setItem(BK_KEY, bkNorm(c)); } catch (e) { /* private mode */ } }
+  function bkGen() {
+    // 28 chars from a 33-letter alphabet (no I L O 0 1): codes stay readable
+    var A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789", s = "";
+    try {
+      var a = new Uint8Array(28);
+      window.crypto.getRandomValues(a);
+      for (var i = 0; i < 28; i++) s += A.charAt(a[i] % A.length);
+    } catch (e) { /* very old browser */ }
+    while (s.length < 28) s += A.charAt(Math.floor(Math.random() * A.length));
+    return s.slice(0, 28);
+  }
+
+  function bkDraw() {
+    var el = $("bk-code");
+    if (!el) return;
+    var c = bkCode();
+    el.textContent = c ? bkDashed(c) : "\u00b7\u00b7\u00b7\u00b7 \u00b7\u00b7\u00b7\u00b7 \u00b7\u00b7\u00b7\u00b7 \u00b7\u00b7\u00b7\u00b7 \u00b7\u00b7\u00b7\u00b7 \u00b7\u00b7\u00b7\u00b7 \u00b7\u00b7\u00b7\u00b7";
+    var cb = $("bk-copy");
+    if (cb) cb.disabled = !c;
+  }
+
+  function bkUpload(code) {
+    var payload = { uid: deviceId(), fr: frAll(), bl: frBlockedAll() };
+    if (code) payload.code = code;
+    fetch("/api/friends/backup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (j && j.ok && j.code) bkSave(j.code);   // the server echoes ours, or made one
+      bkDraw();
+    }).catch(function () { /* offline: the next open or change syncs again */ });
+  }
+
+  /* After every friends change (add, rename, remove, block, unblock) keep
+     the vault fresh, debounced: friends move between lists often. */
+  function bkSync() {
+    if (!bkCode()) return;   // nothing to protect yet: the code is made when the sheet opens or the first friend arrives
+    clearTimeout(bkTimer);
+    bkTimer = setTimeout(function () { bkUpload(bkCode()); }, 3000);
+  }
+
+  function bkEnsure() {       // the friends sheet was opened: show a code and sync the vault
+    var c = bkCode();
+    if (!c) { c = bkGen(); bkSave(c); }
+    bkDraw();
+    bkUpload(c);
+  }
+
+  function bkCopyOld(t) {
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = t;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch (e) { return false; }
+  }
+
+  function bkRestore() {
+    if (bkBusy) return;
+    var inp = $("bk-in");
+    var errEl = $("bk-err");
+    var c = bkNorm(inp && inp.value);
+    errEl.hidden = true;
+    if (!/^[A-Z0-9]{28}$/.test(c)) {
+      errEl.textContent = "That code looks wrong: a backup code has 7 groups of letters and numbers, like XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX.";
+      errEl.hidden = false;
+      return;
+    }
+    bkBusy = true;
+    $("bk-use").disabled = true;
+    fetch("/api/friends/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: c })
+    }).then(function (r) { return r.json().catch(function () { return {}; }); }).then(function (j) {
+      bkBusy = false;
+      $("bk-use").disabled = false;
+      if (!j || !j.ok) {
+        errEl.textContent = "That code did not work. Check it and try again.";
+        errEl.hidden = false;
+        return;
+      }
+      // The code wins: this browser becomes that person again.
+      var newUid = String(j.uid || "").toLowerCase();
+      if (/^[0-9a-f]{12}$/.test(newUid)) { try { localStorage.setItem(DEV_KEY, newUid); } catch (e) { /* private mode */ } }
+      // Merge: keep this browser's friends, add the code's friends and blocked.
+      function mergeList(current, incoming) {
+        var seen = {};
+        current.forEach(function (f) { seen[f.id] = f; });
+        (Array.isArray(incoming) ? incoming : []).forEach(function (f) {
+          if (f && /^[0-9a-f]{12}$/.test(String(f.id)) && !seen[f.id]) {
+            seen[f.id] = { id: String(f.id), n: String(f.n || "").slice(0, 20) || "Friend", at: Number(f.at) || Date.now() };
+          }
+        });
+        var merged = [];
+        Object.keys(seen).forEach(function (k) { merged.push(seen[k]); });
+        merged.sort(function (a, b) { return (a.at || 0) - (b.at || 0); });
+        return merged.slice(0, 20);
+      }
+      frPut(mergeList(frAll(), j.fr));
+      frBlockedPut(mergeList(frBlockedAll(), j.bl));
+      // From now on this browser keeps that code's vault fresh.
+      bkSave(c);
+      if (inp) inp.value = "";
+      frDraw();
+      frHome();   // open the friends socket so their online status shows at once
+      toast("Your friends are back.");
+      // A live socket (if any) must learn the new device id right away.
+      if (socket) {
+        if (socket.connected) { socket.emit("device", { id: deviceId() }); frSendList(); }
+        else socket.connect();
+      }
+      bkUpload(c);
+    }).catch(function () {
+      bkBusy = false;
+      $("bk-use").disabled = false;
+      errEl.textContent = "Could not reach the server. Try again.";
+      errEl.hidden = false;
+    });
+  }
+
+  $("bk-head").addEventListener("click", function () {
+    var open = this.getAttribute("aria-expanded") === "true";
+    this.setAttribute("aria-expanded", open ? "false" : "true");
+    $("bk-body").hidden = open;
+  });
+  $("bk-copy").addEventListener("click", function () {
+    var c = bkCode();
+    if (!c) return;
+    var t = bkDashed(c);
+    var done = function () { toast("Backup code copied."); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(t).then(done, function () { if (bkCopyOld(t)) done(); });
+    } else if (bkCopyOld(t)) done();
+  });
+  $("bk-use").addEventListener("click", bkRestore);
+  $("bk-in").addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); $("bk-use").click(); } });
 
   /* One small card, always the same size: a title line and one row. */
   function frCard(title, row) {
@@ -1658,15 +1897,16 @@
     if (!btn) return;
     var on = l.filter(function (f) { return frStatus[f.id] === "on"; }).length;
     var invite = !!(frIncoming && !frIncoming.accepted);
-    btn.hidden = !l.length && !bl.length;
+    btn.hidden = false;   // always reachable: a new browser needs it to enter a backup code
     btn.classList.toggle("has-invite", invite);
     var badge = $("fr-badge");
     badge.hidden = !on && !invite;
     badge.textContent = invite ? "1" : String(on);
     btn.setAttribute("aria-label", "Your friends" + (on ? ", " + on + " online" : ""));
     $("friends-n").textContent = on ? on + " online" : l.length + (l.length === 1 ? " friend" : " friends");
-    var dlg = $("dlg-friends");
-    if (!l.length && !bl.length && dlg.open) dlg.close();
+    var emptyEl = $("fr-empty");
+    if (emptyEl) emptyEl.hidden = !!(l.length || bl.length);
+    bkDraw();
     var ul = $("fr-list");
     ul.textContent = "";
     ul.hidden = !l.length;
@@ -1747,6 +1987,7 @@
   $("fr-open").addEventListener("click", function () {
     frEditing = "";
     frDraw();
+    bkEnsure();
     $("dlg-friends").showModal();
     frHome();
   });

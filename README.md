@@ -6,16 +6,22 @@ Talk to one random stranger. Ochena is an anonymous, one-on-one text chat that p
 
 ![Home](screenshots/home-light.png) ![Home dark](screenshots/home-dark.png)
 
+![Pick your interests](screenshots/interests-dialog.png)
+
+![A match with shared interests](screenshots/chat-interests-light.png) ![The same match in dark mode](screenshots/chat-interests-dark.png)
+
 ## Features
 
 - **Anonymous 1-on-1 chat** with a random stranger, in English or Bangla (Bengali font included).
 - **Matchmaking scope** — on the rules screen, choose **🌍 Worldwide** (meet anyone) or **🇧🇩 Only Bangladesh** (meet only people whose connection is in Bangladesh). The choice is remembered in the browser, and both sides' choices are enforced: someone who chose "Only Bangladesh" is never matched with a person outside Bangladesh, even if that person chose Worldwide.
+- **Match by interests** (optional) — on the rules screen, tap **✨ Match by interests** and pick what you like, however you like: one interest, a few, all 21, or none; add an optional university from a searchable list, or pick the campus alone. The matchmaker first looks for someone who fits your picks — a shared interest or the same campus (both at once when you are lucky); if nobody fits within a few seconds, you meet anyone. When two people are matched, both see a line like *"Matched! Same campus (NSU) and you both like: 🏏 Cricket"* with one tappable first question (a campus-only match says *"Matched! Same campus (NSU)"*). Without picks, matching works exactly as before. Picks are saved only in your browser, only the interests you share with a partner are ever shown to them, and the university is only ever shown to someone who picked the same one.
 - **Stranger's country flag** — when two people from different countries are matched, each sees a small flag and country pill in the chat header (for example "From Bangladesh"), plus a flag on the first system line. People in the same country see no flag. A VPN shows the VPN's country.
 - **Friends ("Not strangers anymore?")** — after 10 text messages from **each** side, both people get a small card asking *Not strangers anymore?* If **both** tap yes, each can give the other a name. The name (and the friend list) stays on that phone only — no phone number, no profile, no name is ever shared. Friends see each other's online status (on / in a chat / offline) and can invite each other to a new chat with one tap (30 s to answer, one invite at a time, max 3 invites per 2 minutes). You can remove a friend at any time, and a friendship neither side uses for 90 days quietly expires. **Report** ends a friendship instantly and for good. **Block** ends the chat, moves the friend to a **Blocked** section of the friends sheet (their name stays on your phone) and stops matching — and one tap on **Unblock** brings the friendship straight back, name and all. Blocking someone who was never a friend cannot be undone.
 - **Emoji reactions**, Messenger-style: tap any message to open the reaction bar (laugh, heart, wow, sad, angry, like), tap the same emoji again to remove it. Both strangers see the badge under the message.
 - **Edit a sent message**, Messenger-style: tap your own text message and pick the pencil — the message drops into the composer, you fix it and send. Both sides see the new text with a small *Edited* mark; quotes, reactions and the friends-history entry all stay in sync. Partner messages cannot be edited, and Esc cancels.
 - **Reply to a message**: the quoted message appears inside your bubble, and clicking a quote jumps back to the original. Swipe a message to the right on a phone to reply.
 - **Friends' conversation history**: chats between friends are kept — a chat that turns two strangers into friends is archived the moment both say yes, and every later chat between them starts with the earlier conversation dimmed above it ("Earlier messages with …"). **Stranger chats are never stored anywhere.** Removing or reporting a friend deletes the history; blocking suspends it (an unblock resumes it). Last 300 messages per pair, on disk in `data.json`.
+- **Friends backup code** — the friends sheet carries a "Keep your friends safe: backup code" section: a random 28-character code (7 groups) in a dashed box with a green **Copy code** button. The code is the way to carry your friends to a new phone, another browser, or back after clearing this browser: open the friends sheet there, tap **I have a code**, type the code and press **Use code** — the friends come back with their names, their online status and the shared history. The browser that restores becomes that person again (the device id travels with the code). The code is kept in the browser and mirrored on the server in a small vault (device id, friend ids and the nicknames you gave them); whoever holds the code can act as you, so it is never to be shared. Vaults nobody syncs for 120 days quietly expire. The friends button is always reachable on the home screen, so even a fresh browser can restore before making any friend.
 - **Typing indicator** and **read receipts** (Sent / Seen).
 - **File sharing**: images, video, PDF and any file up to 80 MB, rendered inline with a fullscreen viewer.
 - **Next stranger** with one tap (tap twice to confirm), **report** and **block**.
@@ -33,9 +39,13 @@ Talk to one random stranger. Ochena is an anonymous, one-on-one text chat that p
 
 ![A blocked friend](screenshots/friends-blocked.png) ![Friends again after Unblock](screenshots/friends-unblocked.png)
 
+![Your friends backup code](screenshots/friends-backup.png) ![The backup code in dark mode](screenshots/friends-backup-dark.png)
+
+![Friends restored from the code on a fresh browser](screenshots/friends-restored.png)
+
 ## Tech stack
 
-- **Node.js + Express** — static hosting and a REST endpoint (`/api/online-count`).
+- **Node.js + Express** — static hosting and REST endpoints (`/api/online-count`, plus the friends backup-code sync/restore API).
 - **Socket.IO** — matchmaking, message relay, reactions, typing indicator, read receipts and binary file transfer.
 - **Vanilla JavaScript** frontend — no framework, no build step. Open `public/` and it works.
 
@@ -52,7 +62,7 @@ npm start
 
 Then open <http://localhost:3000>. To test the chat, open a second browser window (or an incognito window) at the same address — the two visitors are matched with each other.
 
-> The server needs no database. Pairs, messages and files live only in memory for as long as the chat lasts. The only files on disk are `data.json` (friend pairs, block pairs and the **friends'** conversation history — random device ids, message text and timestamps only, never names; stranger chats are never stored) and `reports.log` (created only when someone reports a chat). Delete both and nothing else is lost. On hosts that provide a `DATA_DIR` (ZCode Sites, Render disks), both files are written there so they survive restarts.
+> The server needs no database. Pairs, messages and files live only in memory for as long as the chat lasts. The only files on disk are `data.json` (friend pairs, block pairs, the **friends'** conversation history and the friends **backup-code vaults** — random device ids, message text and timestamps only; the vaults additionally hold the nicknames their owner gave their friends, readable only with the 28-character backup code; stranger chats are never stored) and `reports.log` (created only when someone reports a chat). Delete both and nothing else is lost. On hosts that provide a `DATA_DIR` (ZCode Sites, Render disks), both files are written there so they survive restarts.
 
 ## Configuration
 
@@ -72,13 +82,13 @@ The country of every visitor is detected **server-side**: a CDN country header (
 ochena/
 ├── server.js                 # Express + Socket.IO: matchmaking, relay, friends, file pass-through
 ├── package.json
-├── data.json                 # created at runtime: friend pairs, block pairs and friends' history (random ids only; stranger chats are never stored)
+├── data.json                 # created at runtime: friend pairs, block pairs, friends' history and backup-code vaults (random ids; stranger chats are never stored)
 ├── reports.log               # created at runtime: reported chats (last 50 messages)
 ├── public/
 │   ├── index.html             # Home, 18+ gate and the chat screen
 │   ├── help.html              # Help Center, feedback, terms, privacy, safety pages
 │   ├── assets/
-│   │   ├── js/                # chat.js (chat app), help, feedback, theme-init scripts
+│   │   ├── js/                # chat.js (chat app), interests.js (match-by-interests picker), help, feedback, theme-init scripts
 │   │   ├── css/               # Main stylesheet + info-page styles (light and dark)
 │   │   ├── fonts/             # Noto Sans Bengali
 │   │   └── img/               # Share card and safety illustrations
@@ -90,8 +100,8 @@ ochena/
 
 | Event | Direction | Payload |
 | --- | --- | --- |
-| `newMatch` / `setInterests` | client → server | start matchmaking. `newMatch` carries the gate-screen scope: `{ matchCountry: "BD" }` for Only Bangladesh, `{ matchCountry: "" }` for Worldwide. `setInterests` also accepts a `location` (`{ country, countryCode }`), honored only when the server runs with `ALLOW_CLIENT_GEO=1` |
-| `partner` / `searching` / `clearChat` | server → client | match found / still looking / wipe the old conversation. `partner` carries `{ country, countryCode, you: { country, countryCode }, interests }` — the stranger's country plus your own, so the header flag pill appears only when the two differ |
+| `newMatch` / `setInterests` | client → server | start matchmaking. `newMatch` carries the gate-screen scope: `{ matchCountry: "BD" }` for Only Bangladesh, `{ matchCountry: "" }` for Worldwide, plus the interests pick when it is on: `it: [ids]` (any number of the 21 picker interests — an empty `it` with `un` set means campus-only matching) and `un: "nsu"` (optional university code). `setInterests` also accepts a `location` (`{ country, countryCode }`), honored only when the server runs with `ALLOW_CLIENT_GEO=1` |
+| `partner` / `searching` / `clearChat` | server → client | match found / still looking / wipe the old conversation. `partner` carries `{ country, countryCode, you: { country, countryCode }, interests, uni }` — the stranger's country plus your own (so the header flag pill appears only when the two differ), `interests` = only the ids you BOTH picked, `uni` = the university code only when you both picked the same one |
 | `chatMessage` | both ways | `{ id, text, reply?: { id, who, text } }` or `{ id, file: { name, type, size, data } }` |
 | `messageReaction` | both ways | `{ id, emoji }` — emoji name or `""` to remove |
 | `messageEdit` | both ways | `{ id, text }` — edit a text message you already sent; both copies show the new text with an "edited" mark, quotes and history included |
@@ -113,6 +123,15 @@ ochena/
 | `fr:unblocked` | server → client | `{ id, ok }` — the unblock answer: `ok: true` = friends again (the entry returns to the friends list), `ok: false` = the friendship expired while blocked (the entry is dropped) |
 | `fr:history` | both ways | client sends `{ id }` when a friend chat starts; server answers `{ id, msgs: [{ me, x, t, e }] }` — the friends' archived conversation, `me` telling whose message it was, `e` = edited. Stranger chats have no history |
 | `report` / `block` | client → server | `{ reason }` — report the current partner (chat ends, friendship ends for good, the last 50 messages go to `reports.log`) / block them (chat ends, matching stops; a blocked friend is only suspended and can be unblocked) |
+
+Two plain REST endpoints complete the friends backup code (no socket needed, rate-limited per IP):
+
+| Endpoint | Direction | Payload |
+| --- | --- | --- |
+| `POST /api/friends/backup` | client → server | `{ uid, fr, bl, code? }` — sync the vault (device id, friends, blocked friends with their nicknames). With `code` the same vault is updated; without it a new code is created. Answers `{ ok, code }` |
+| `POST /api/friends/restore` | client → server | `{ code }` — open the vault. Answers `{ ok, uid, fr, bl }` (404 for an unknown code) |
+
+Client-side, the browser keeps everything in `localStorage`: `oc_device` (your random 12-hex id), `oc_friends` / `oc_blocked` (your lists with the nicknames), `oc_backup` (your backup code). On the server, the vaults live in `data.json` next to the friend pairs.
 
 ## Deploy
 
